@@ -4,7 +4,7 @@
  */
 
 // Cache version tied to build time — changes on every deploy, busting stale asset caches
-const CACHE_VERSION = '1796491424280';
+const CACHE_VERSION = '1796551355514';
 const STATIC_CACHE = `code-reels-static-${CACHE_VERSION}`;
 const DATA_CACHE = `code-reels-data-${CACHE_VERSION}`;
 const RUNTIME_CACHE = `code-reels-runtime-${CACHE_VERSION}`;
