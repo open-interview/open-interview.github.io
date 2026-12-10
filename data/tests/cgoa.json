@@ -8,24 +8,24 @@
     "questions": [
       {
         "id": "cgoa-q-0",
-        "questionId": "q-6422",
-        "question": "Design a CGOA wrapper for a C long-running data processor that reports progress via a callback: void process_data_async(const uint8_t* data, size_t len, void (*progress)(int pct, void* user), void* user); Expose in Go: func ProcessData(data []byte) (<-chan int, func()) which starts processing in a separate C thread, forwards progress updates to a Go channel, and returns a cancel function to stop and free resources. Include a header, a minimal C implementation, the Go binding, and a small Go program showing two concurrent processors?",
+        "questionId": "q-24680",
+        "question": "Design a CGOA wrapper for a C streaming API: void start_streaming(const uint8_t* data, size_t len, void (*chunk_cb)(const char* json, void* ctx), void* ctx); The C library emits a JSON chunk for each processed record via chunk_cb; each chunk is allocated with malloc and must be freed by the receiver after copying. Provide: 1) a header and minimal C impl that registers a callback, streams chunks, and frees each JSON after callback; 2) a Go binding exposing StreamProcess(data []byte) error that wires the callback and streams input; and 3) a Go program that feeds a continuous data stream to a worker pool, collecting per chunk JSON into Go structures, freeing C memory, and propagating errors?",
         "type": "single",
         "options": [
           {
             "id": "a",
-            "text": "Map TaskHandle* to a Go-driven progress/error channel pair. The C callback allocates JSON via malloc; Go copies it into a Go string and frees the C memory. Use a mutex-protected registry to route call",
-            "isCorrect": false
+            "text": "```c // header.h #ifndef STREAM_WRAPPER_H #define STREAM_WRAPPER_H #include <stddef.h> #include <stdint.h> typedef void (*chunk_callback_t)(const char* json, void* ctx); void start_streaming( const uint8_t* data, size_t…",
+            "isCorrect": true
           },
           {
             "id": "b",
-            "text": "Map C User to Go: FetchUser calls C.fetch_user, checks nil, copies fields with C.GoString, then calls C.free_user(u). Return an idiomatic Go struct. On error, return a descriptive error. Launch two go",
+            "text": "Design a CGO wrapper for a C function with the signature: ```c batch_process_blocks(const void** blocks, const size_t* lengths, size_t n, char** out_json); ``` It processes n binary blocks and returns a malloc-allocated…",
             "isCorrect": false
           },
           {
             "id": "c",
-            "text": "Create a per-call Go context and pass a go:export callback to C. Use a cgo.Handle to hold a Go channel and send progress integers from the C callback. ProcessData allocates the handle, invokes process_data_async with th…",
-            "isCorrect": true
+            "text": "Design a CGOA binding where StartAsync launches a C async task and returns a Go channel for results. Use cgo.Handle to carry the Go callback object through the C layer, ensure the callback switches to",
+            "isCorrect": false
           },
           {
             "id": "d",
@@ -33,233 +33,143 @@
             "isCorrect": false
           }
         ],
-        "explanation": "## Why This Is Asked\nTests knowledge of CGO cross-language callbacks, memory ownership, and safe cancellation in a realistic long-running task.\n\n## Key Concepts\n- CGO callbacks from C to Go\n- go:export integration\n- Per-call context via cgo.Handle\n- Thread lifecycle and cancellation\n- Resource cleanup across language boundaries\n\n## Code Example\n\n```c\n// header: proc.h\n#ifndef PROC_H\n#define PROC_H\n#include <stdint.h>\n#include <stdlib.h>\n\ntypedef void (*progress_cb)(int pct, void* user);\nvoid process_data_async(const uint8_t* data, size_t len, progress_cb cb, void* user);\nvoid abort_processing(void* handle);\n#endif\n```\n\n```c\n// implementation: proc.c\n#include \"proc.h\"\n#include <pthread.h>\n#include <unistd.h>\n\ntypedef struct {\n    const uint8_t* data;\n    size_t len;\n    progress_cb cb;\n    void* user;\n    int cancelled;\n    pthread_t thread;\n} process_context_t;\n\nstatic void* process_thread(void* arg) {\n    process_context_t* ctx = (process_context_t*)arg;\n    for (int i = 0; i <= 100 && !ctx->cancelled; i++) {\n        usleep(10000); // simulate work\n        if (ctx->cb) ctx->cb(i, ctx->user);\n    }\n    return NULL;\n}\n\nvoid process_data_async(const uint8_t* data, size_t len, progress_cb cb, void* user) {\n    process_context_t* ctx = malloc(sizeof(process_context_t));\n    ctx->data = data;\n    ctx->len = len;\n    ctx->cb = cb;\n    ctx->user = user;\n    ctx->cancelled = 0;\n    pthread_create(&ctx->thread, NULL, process_thread, ctx);\n    pthread_detach(ctx->thread);\n}\n\nvoid abort_processing(void* handle) {\n    process_context_t* ctx = (process_context_t*)handle;\n    if (ctx) ctx->cancelled = 1;\n}\n```\n\n```go\n// binding: proc.go\npackage main\n\n/*\n#cgo CFLAGS: -I.\n#cgo LDFLAGS: -L. -lproc\n#include \"proc.h\"\n#include <stdint.h>\n\n//export progressCallback\nvoid progressCallback(int pct, void* user) {\n    // This will be implemented in Go\n}\n*/\nimport \"C\"\nimport (\n    \"runtime\"\n    \"sync\"\n    \"unsafe\"\n)\n\ntype processor struct {\n    ch    chan int\n    ctx   *C.process_context_t\n    mutex sync.Mutex\n}\n\nvar processors = make(map[uintptr]*processor)\nvar processorsMutex sync.Mutex\n\n//export progressCallback\nfunc progressCallback(pct C.int, user unsafe.Pointer) {\n    handle := uintptr(user)\n    processorsMutex.Lock()\n    defer processorsMutex.Unlock()\n    \n    if proc, exists := processors[handle]; exists {\n        select {\n        case proc.ch <- int(pct):\n        default:\n        }\n    }\n}\n\nfunc ProcessData(data []byte) (<-chan int, func()) {\n    ch := make(chan int, 10)\n    proc := &processor{ch: ch}\n    \n    handle := C.malloc(C.size_t(unsafe.Sizeof(uintptr(0))))\n    *(*uintptr)(handle) = uintptr(unsafe.Pointer(proc))\n    \n    processorsMutex.Lock()\n    processors[uintptr(handle)] = proc\n    processorsMutex.Unlock()\n    \n    cdata := (*C.uint8_t)(unsafe.Pointer(&data[0]))\n    C.process_data_async(cdata, C.size_t(len(data)), \n        (C.progress_cb)(C.progressCallback), handle)\n    \n    cancel := func() {\n        proc.mutex.Lock()\n        defer proc.mutex.Unlock()\n        \n        if proc.ctx != nil {\n            C.abort_processing(unsafe.Pointer(proc.ctx))\n        }\n        \n        processorsMutex.Lock()\n        delete(processors, uintptr(handle))\n        processorsMutex.Unlock()\n        \n        C.free(handle)\n        close(ch)\n    }\n    \n    runtime.SetFinalizer(proc, func(*processor) {\n        cancel()\n    })\n    \n    return ch, cancel\n}\n```\n\n```go\n// main.go\npackage main\n\nimport (\n    \"fmt\"\n    \"time\"\n)\n\nfunc main() {\n    data1 := make([]byte, 1000)\n    data2 := make([]byte, 2000)\n    \n    ch1, cancel1 := ProcessData(data1)\n    ch2, cancel2 := ProcessData(data2)\n    \n    go func() {\n        for pct := range ch1 {\n            fmt.Printf(\"Processor 1: %d%%\\n\", pct)\n        }\n    }()\n    \n    go func() {\n        for pct := range ch2 {\n            fmt.Printf(\"Processor 2: %d%%\\n\", pct)\n        }\n    }()\n    \n    time.Sleep(2 * time.Second)\n    cancel1()\n    \n    time.Sleep(1 * time.Second)\n    cancel2()\n    \n    fmt.Println(\"All processors stopped\")\n}\n```\n\n## Implementation Notes\n- Use cgo.Handle for safe Go object references\n- Implement proper cancellation and cleanup\n- Handle concurrent access with mutexes\n- Use buffered channels to prevent blocking\n- Set finalizers for resource cleanup",
-        "difficulty": "beginner"
+        "explanation": "## Why This Is Asked\nThis question tests cross-language callback design, memory ownership, and streaming backpressure between C and Go via CGO. It exercises careful lifetime management and error propagation in real-time data pipelines.\n\n## Key Concepts\n\n### CGO Callbacks and Memory Management\n- **Exported Go functions**: Functions callable from C must be marked with `//export` and use `extern \"C\"` in the C comment block\n- **Memory ownership**: C allocates with `malloc`, Go must call `C.free()` after copying to avoid leaks\n- **cgo.Handle**: Pass context safely across the language boundary without risking garbage collection\n\n### Worker Pool and Backpressure\n- **Channel buffering**: Prevents blocking when producers outpace consumers\n- **Synchronization**: Use `sync.WaitGroup` to coordinate worker shutdown\n- **Error propagation**: Dedicated error channel ensures errors aren't lost in concurrent flows\n\n## Implementation Notes\n\n1. **Callback safety**: The C wrapper function bridges C's raw function pointer to Go's exported function, passing context via `cgo.Handle`\n\n2. **Memory lifecycle**: C allocates JSON → Go copies via `C.GoString` → Go calls `C.free()` immediately after\n\n3. **Worker pool design**: Multiple goroutines consume chunks concurrently, with channels providing backpressure signals\n\n4. **Error handling**: Errors flow through a dedicated channel to avoid blocking the processing pipeline",
+        "difficulty": "advanced"
       },
       {
         "id": "cgoa-q-1",
-        "questionId": "q-26922",
-        "question": "Design a CGOA wrapper for a C function int hash_with_salt(const char* input, const char* salt, char** out_hex); The function returns a malloc'ed hex digest. Expose Go: func HashWithSalt(input string, salt string) (string, error). Ensure correct memory ownership and freeing, and demonstrate concurrent calls from two goroutines. Provide a header, a minimal C impl (no string literals needed), the Go binding, and a small program that hashes two inputs in parallel?",
+        "questionId": "q-8536",
+        "question": "Design a CGOA wrapper for a C timer API: int start_timer(int ms, void (*cb)(int id, void* user), void* user); void stop_timer(int id); Expose Go: StartTimer(ms int) (int, error) and StopTimer(id int) error that support multiple timers concurrently. Include a header, a minimal C implementation that creates a thread per timer and calls cb(id, user) after sleeping, and a Go binding plus a small program that starts two timers in parallel and cancels one. Emphasize memory safety and use of runtime/cgo Handle to pass Go callbacks into C?",
         "type": "single",
         "options": [
           {
             "id": "a",
-            "text": "HashWithSalt should call hash_with_salt, copy the C string to a Go string using GoString, then free the C buffer. Return a clear error if the C function returns NULL. Ensure no Go pointers cross the b",
-            "isCorrect": true
+            "text": "Bridge the C streaming API with a per-call context in CGO. The C side calls a chunk_cb for each chunk, computes a per-chunk CRC32, and returns a malloc-allocated JSON blob in out_json. The Go binding",
+            "isCorrect": false
           },
           {
             "id": "b",
-            "text": "Design a CGO wrapper for a C function that processes a stream of numeric batches, computing a histogram and returning a malloc-allocated JSON summary per batch. The C API is `histogram_batch(const double* data, size_t n…",
+            "text": "Use CGO to wrap reverse_inplace with a Go helper that copies s to a C buffer (C.CString), defers C.free, calls C.reverse_inplace, and returns C.GoString. In main, spawn two goroutines with distinct st",
             "isCorrect": false
           },
           {
             "id": "c",
-            "text": "A robust solution defines a C wrapper that stores a callback function pointer, a register_callback function to install it, and a trigger function that invokes it. In Go, export goCallback and pass it to C using CGO, ens…",
+            "text": "To implement this CGOA wrapper, expose a C function compute_batch(const double* data, size_t n, char** out_json, int* err) that returns a malloc’d JSON string in out_json and 0 on success or non-zero",
             "isCorrect": false
           },
           {
             "id": "d",
-            "text": "Implement a CGO wrapper that uses a Go callback registered via a gcgo.Handle. C streams input chunks, calls on_record for each json_record (malloc'ed); Go copies the data, frees the C string, and send",
-            "isCorrect": false
+            "text": "Use a per-timer C thread that sleeps for ms and then invokes cb(id, user). In Go, expose StartTimer(ms int) (int, error) and StopTimer(id int) error that support multiple timers concurrently. Store Go",
+            "isCorrect": true
           }
         ],
-        "explanation": "## Why This Is Asked\n\nTests memory ownership and safe CGO patterns when C allocates output.\n\n## Key Concepts\n\n- CGO memory ownership\n- Converting C strings to Go\n- Error propagation across FFI\n- Concurrency with cgo across goroutines\n\n## Code Example\n\n```c\nint hash_with_salt(const char* input, const char* salt, char** out_hex) {\n  if (!input || !salt || !out_hex) return -1;\n  *out_hex = (char*)malloc(16);\n  if (!*out_hex) return -1;\n  for (int i = 0; i < 16; i++) (*out_hex)[i] = 0;\n  return 0;\n}\n```\n\n```go\nfunc HashWithSalt(input string, salt string) (string, error) {\n  // placeholder implementation sketch\n  return \"\", nil\n}\n```\n\n## Follow-up Questions\n\n- How would you adapt the Go binding for streaming multiple inputs concurrently without race conditions?\n- How do you validate the salt length and input encoding in the C layer?",
+        "explanation": "## Why This Is Asked\nTests CGOA basics: cross-language resource lifecycle, concurrency, safe callback from C to Go, and memory management with cgo.Handle.\n\n## Key Concepts\n- cgo and C-to-Go callbacks\n- runtime/cgo.Handle lifecycle\n- Thread-safety with multiple timers\n- Cleanup on stop and program exit\n\n## Code Example\n```javascript\n// Sketch: Go binding uses //export callback to invoke Go function via a handle\n```\n\n## Follow-up Questions\n- How would you handle timer drift and scheduling accuracy in this wrapper?\n- What changes if the C timer API changes to return a handle on start and require that stop cancels by handle?",
         "difficulty": "beginner"
       },
       {
         "id": "cgoa-q-2",
-        "questionId": "q-28979",
-        "question": "Design a CGOA wrapper for a C function that encrypts a streaming batch of blocks and returns per-block ciphertext metadata. The C API is int encrypt_batch(const uint8_t** blocks, size_t n, size_t block_len, char** out_json); out_json is malloc'ed JSON like [{\"idx\":0,\"cipher\":\"<hex>\",\"nonce\":\"<hex>\",\"ok\":true},...]. Provide: 1) a header and minimal C implementation (no libs) 2) a Go binding exposing EncryptBatch(blocks [][]byte) (string, error) via CGO 3) a Go program using a worker pool to feed blocks and collect per-block results with proper memory ownership and error propagation?",
+        "questionId": "q-29925",
+        "question": "Design a CGOA wrapper for a C function that processes a batch of integers and reports progress via a callback. C API: int process_batch(const int* input, size_t n, int op_code, void (*progress)(size_t i, size_t total, void* ctx), void* ctx, int* out_result); op_code: 0 negate, 1 increment, 2 double. Expose Go: ProcessBatch(input []int, opCode int) (int, error) and stream progress through a Go channel using a trampoline callback. Include header, a minimal C impl, and the Go binding with a small main that prints progress?",
         "type": "single",
         "options": [
           {
             "id": "a",
-            "text": "Use C to own the allocated memory and expose two symbols: generate_seq and free_seq. Go binds via CGO, calling into C to obtain a raw *C.int and later frees it with free_seq. Two goroutines race-safe",
+            "text": "Use a per-call Go handle to shuttle chunks from C threads into Go. Pass the handle as user; Go trampoline copies chunk into a new Go slice, sends on the channel, then frees the C buffer. Cancel by cal",
             "isCorrect": false
           },
           {
             "id": "b",
-            "text": "Design a CGOA wrapper for a C function that encrypts streaming blocks and returns per-block ciphertext metadata. The C API: int encrypt_batch(const uint8_t** blocks, size_t n, size_t block_len, char**",
+            "text": "Implement a CGO wrapper using a trampoline callback: create a registry of Go channels keyed by an opaque ctx, pass uintptr(ctx) to C, export a Go callback via //export, and have C call back with i/tot",
             "isCorrect": true
           },
           {
             "id": "c",
-            "text": "Each Searcher owns its own C ctx. NewSearcher calls init to allocate, Update feeds chunks via search_update, collecting bytes into a Go buffer, Final calls search_final and then frees the ctx. Go code",
+            "text": "Check for NULL, copy with GoString, then free with C.free(unsafe.Pointer(ptr)). Return (string, error). Include <stdlib.h> and declare the C function. Avoid using the original pointer after free; ensu",
             "isCorrect": false
           },
           {
             "id": "d",
-            "text": "Propose a CGO wrapper that uses a C function to register a stream callback, with a Go channel wrapped by a cgo.Handle as the ctx. A single C callback pushes values into the Go channel via an exported",
+            "text": "Validate input dims, allocate an output slice, pass pointers to C.matvec via CGO, and convert results back to Go safely. The two goroutines should operate on distinct A/x inputs with a sync.WaitGroup",
             "isCorrect": false
           }
         ],
-        "explanation": "## Why This Is Asked\nTests ability to design CGO interfaces that manage cross-language ownership, memory lifetimes, and error propagation, plus a practical streaming workflow.\n\n## Key Concepts\n\n- CGO memory ownership: malloc/free across Go/C\n- Passing Go slices to C: array of pointers and stride\n- JSON parsing with error handling in Go\n\n## Code Example\n\n```go\n// Skeleton EncryptBatch binding usage\n```\n\n## Follow-up Questions\n\n- How would you handle block_len variability?\n- How to detect and recover from partial failures within a batch?",
-        "difficulty": "intermediate"
+        "explanation": "## Why This Is Asked\nTests CGO callback bridging, memory ownership, and safe Go-C interaction. Uses an opaque ctx handle, not embedding Go pointers in C, and validates concurrent progress streaming.\n\n## Key Concepts\n- CGO callback bridges\n- Go-C memory ownership rules\n- Exported Go callbacks and trampoline\n- Context handles and Go channels\n- Concurrency with progress streams\n\n## Code Example\n```c\n// cgoa_progress.h\ntypedef void (*progress_cb)(size_t i, size_t total, void* ctx);\nint process_batch(const int* input, size_t n, int op_code, progress_cb cb, void* ctx, int* out_result);\n```\n```c\n// cgoa_progress.c\n#include \"cgoa_progress.h\"\n#include <stdlib.h>\nstatic inline void call_progress(progress_cb cb, size_t i, size_t total, void* ctx){ if(cb) cb(i, total, ctx); }\nint process_batch(const int* input, size_t n, int op_code, progress_cb cb, void* ctx, int* out_result){ int sum=0; for(size_t i=0;i<n;i++){ int v=input[i]; if(op_code==0) v=-v; else if(op_code==1) v+=1; else if(op_code==2) v*=2; sum+=v; if(n>0 && (i+1)*10>=n){ call_progress(cb, i+1, n, ctx); } } *out_result=sum; return 0; }\n```\n```go\n// cgoa_progress.go\npackage main\n/*\n#include \"cgoa_progress.h\"\nextern void goProgressCallback(uintptr_t ctx, size_t i, size_t total);\nstatic inline void trampoline_progress(size_t i, size_t total, void* ctx){ goProgressCallback((uintptr_t)ctx, i, total); }\n*/\nimport \"C\"\nimport (\n  \"fmt\"\n  \"unsafe\"\n)\nvar progRegs = map[uintptr]chan int{}\n//export goProgressCallback\nfunc goProgressCallback(ctx C.uintptr_t, i C.size_t, total C.size_t) {\n  if ch, ok := progRegs[uintptr(ctx)]; ok {\n    ch <- int(i)\n  }\n}\nfunc ProcessBatch(input []int, opCode int) (int, error) {\n  // setup\n  cInput := make([]C.int, len(input))\n  for idx, v := range input { cInput[idx] = C.int(v) }\n  var out C.int\n  ctx := uintptr(unsafe.Pointer(&input))\n  ch := make(chan int, 100)\n  progRegs[ctx] = ch\n  go func(){ for p := range ch { fmt.Println(\"progress:\", p) } }()\n  C.process_batch((*C.int)(&cInput[0]), C.size_t(len(input)), C.int(opCode), C.trampoline_progress, unsafe.Pointer(ctx), &out)\n  delete(progRegs, ctx)\n  return int(out), nil\n}\n```\n\n## Follow-up Questions\n- How would you handle multiple concurrent batches with different op_codes?\n- How to guarantee no goroutine leaks if batches fail early?",
+        "difficulty": "beginner"
       },
       {
         "id": "cgoa-q-3",
-        "questionId": "q-3000",
-        "question": "Implement a CGO wrapper for a C library function that performs a one-shot transform: void transform(const uint8_t* data, size_t n, uint8_t* out, size_t* out_n, int* err); The wrapper should expose a Go function Transform(src []byte) ([]byte, error). Provide a header, a minimal C implementation (e.g., XOR each byte with 0x5A, allocate out via malloc, fill out_n, set err), and a Go program that concurrently calls Transform from two goroutines and prints results. Ensure memory is freed?",
+        "questionId": "q-6422",
+        "question": "Design a CGOA wrapper for a C long-running data processor that reports progress via a callback: void process_data_async(const uint8_t* data, size_t len, void (*progress)(int pct, void* user), void* user); Expose in Go: func ProcessData(data []byte) (<-chan int, func()) which starts processing in a separate C thread, forwards progress updates to a Go channel, and returns a cancel function to stop and free resources. Include a header, a minimal C implementation, the Go binding, and a small Go program showing two concurrent processors?",
         "type": "single",
         "options": [
           {
             "id": "a",
-            "text": "Implement by exposing a CGO wrapper that owns a per-parser Go channel and registers a C callback. Each parse produces a malloc-ed token_json; in the Go callback copy to a string and immediately free v",
-            "isCorrect": false
+            "text": "Create a per-call Go context and pass a go:export callback to C. Use a cgo.Handle to hold a Go channel and send progress integers from the C callback. ProcessData allocates the handle, invokes process_data_async with th…",
+            "isCorrect": true
           },
           {
             "id": "b",
-            "text": "Implement a CGOA wrapper that calls histogram10, checks err, uses C.GoString to copy JSON, and frees the C string with C.free. Build Go data as C.int* via a small wrapper or unsafe conversion. Ensure",
+            "text": "Design approach: Go registers a callback, wraps it with runtime/cgo.NewHandle(cb) and passes the handle’s uintptr to C. An exported bridge function (//export goCallbackBridge) is invoked by C with the",
             "isCorrect": false
           },
           {
             "id": "c",
-            "text": "Design and implement a CGO binding where Go passes a []byte to C; C allocates an output buffer with malloc, XORs every input byte with 0x5A, writes the length to out_n, and signals errors via err. The",
-            "isCorrect": true
+            "text": "Design a Stream wrapper that owns a C handle and a progress channel. Export a C callback with //export to forward progress into Go, using a stable ctx pointer. Guard all Write calls with a mutex; ensu",
+            "isCorrect": false
           },
           {
             "id": "d",
-            "text": "Implement a C header for tile_analyze_batch, a minimal C that computes per-tile average intensity and a batch checksum, returning JSON via malloc. Go binding should expose TileAnalyze(tiles [][]byte)",
+            "text": "Check for NULL, copy with GoString, then free with C.free(unsafe.Pointer(ptr)). Return (string, error). Include <stdlib.h> and declare the C function. Avoid using the original pointer after free; ensu",
             "isCorrect": false
           }
         ],
-        "explanation": "## Why This Is Asked\nTests memory ownership across CGO, error propagation, and concurrent usage of a C function defended by a Go wrapper.\n\n## Key Concepts\n- CGO memory management\n- C-to-Go data transfer\n- Error handling across language boundaries\n- Concurrency safety with shared C resources\n\n## Code Example\n```javascript\n// Implementation code here\n```\n\n## Follow-up Questions\n- How would you handle large outputs or streaming data?\n- What changes are needed to support non-blocking calls?",
+        "explanation": "## Why This Is Asked\nTests knowledge of CGO cross-language callbacks, memory ownership, and safe cancellation in a realistic long-running task.\n\n## Key Concepts\n- CGO callbacks from C to Go\n- go:export integration\n- Per-call context via cgo.Handle\n- Thread lifecycle and cancellation\n- Resource cleanup across language boundaries\n\n## Code Example\n\n```c\n// header: proc.h\n#ifndef PROC_H\n#define PROC_H\n#include <stdint.h>\n#include <stdlib.h>\n\ntypedef void (*progress_cb)(int pct, void* user);\nvoid process_data_async(const uint8_t* data, size_t len, progress_cb cb, void* user);\nvoid abort_processing(void* handle);\n#endif\n```\n\n```c\n// implementation: proc.c\n#include \"proc.h\"\n#include <pthread.h>\n#include <unistd.h>\n\ntypedef struct {\n    const uint8_t* data;\n    size_t len;\n    progress_cb cb;\n    void* user;\n    int cancelled;\n    pthread_t thread;\n} process_context_t;\n\nstatic void* process_thread(void* arg) {\n    process_context_t* ctx = (process_context_t*)arg;\n    for (int i = 0; i <= 100 && !ctx->cancelled; i++) {\n        usleep(10000); // simulate work\n        if (ctx->cb) ctx->cb(i, ctx->user);\n    }\n    return NULL;\n}\n\nvoid process_data_async(const uint8_t* data, size_t len, progress_cb cb, void* user) {\n    process_context_t* ctx = malloc(sizeof(process_context_t));\n    ctx->data = data;\n    ctx->len = len;\n    ctx->cb = cb;\n    ctx->user = user;\n    ctx->cancelled = 0;\n    pthread_create(&ctx->thread, NULL, process_thread, ctx);\n    pthread_detach(ctx->thread);\n}\n\nvoid abort_processing(void* handle) {\n    process_context_t* ctx = (process_context_t*)handle;\n    if (ctx) ctx->cancelled = 1;\n}\n```\n\n```go\n// binding: proc.go\npackage main\n\n/*\n#cgo CFLAGS: -I.\n#cgo LDFLAGS: -L. -lproc\n#include \"proc.h\"\n#include <stdint.h>\n\n//export progressCallback\nvoid progressCallback(int pct, void* user) {\n    // This will be implemented in Go\n}\n*/\nimport \"C\"\nimport (\n    \"runtime\"\n    \"sync\"\n    \"unsafe\"\n)\n\ntype processor struct {\n    ch    chan int\n    ctx   *C.process_context_t\n    mutex sync.Mutex\n}\n\nvar processors = make(map[uintptr]*processor)\nvar processorsMutex sync.Mutex\n\n//export progressCallback\nfunc progressCallback(pct C.int, user unsafe.Pointer) {\n    handle := uintptr(user)\n    processorsMutex.Lock()\n    defer processorsMutex.Unlock()\n    \n    if proc, exists := processors[handle]; exists {\n        select {\n        case proc.ch <- int(pct):\n        default:\n        }\n    }\n}\n\nfunc ProcessData(data []byte) (<-chan int, func()) {\n    ch := make(chan int, 10)\n    proc := &processor{ch: ch}\n    \n    handle := C.malloc(C.size_t(unsafe.Sizeof(uintptr(0))))\n    *(*uintptr)(handle) = uintptr(unsafe.Pointer(proc))\n    \n    processorsMutex.Lock()\n    processors[uintptr(handle)] = proc\n    processorsMutex.Unlock()\n    \n    cdata := (*C.uint8_t)(unsafe.Pointer(&data[0]))\n    C.process_data_async(cdata, C.size_t(len(data)), \n        (C.progress_cb)(C.progressCallback), handle)\n    \n    cancel := func() {\n        proc.mutex.Lock()\n        defer proc.mutex.Unlock()\n        \n        if proc.ctx != nil {\n            C.abort_processing(unsafe.Pointer(proc.ctx))\n        }\n        \n        processorsMutex.Lock()\n        delete(processors, uintptr(handle))\n        processorsMutex.Unlock()\n        \n        C.free(handle)\n        close(ch)\n    }\n    \n    runtime.SetFinalizer(proc, func(*processor) {\n        cancel()\n    })\n    \n    return ch, cancel\n}\n```\n\n```go\n// main.go\npackage main\n\nimport (\n    \"fmt\"\n    \"time\"\n)\n\nfunc main() {\n    data1 := make([]byte, 1000)\n    data2 := make([]byte, 2000)\n    \n    ch1, cancel1 := ProcessData(data1)\n    ch2, cancel2 := ProcessData(data2)\n    \n    go func() {\n        for pct := range ch1 {\n            fmt.Printf(\"Processor 1: %d%%\\n\", pct)\n        }\n    }()\n    \n    go func() {\n        for pct := range ch2 {\n            fmt.Printf(\"Processor 2: %d%%\\n\", pct)\n        }\n    }()\n    \n    time.Sleep(2 * time.Second)\n    cancel1()\n    \n    time.Sleep(1 * time.Second)\n    cancel2()\n    \n    fmt.Println(\"All processors stopped\")\n}\n```\n\n## Implementation Notes\n- Use cgo.Handle for safe Go object references\n- Implement proper cancellation and cleanup\n- Handle concurrent access with mutexes\n- Use buffered channels to prevent blocking\n- Set finalizers for resource cleanup",
         "difficulty": "beginner"
       },
       {
         "id": "cgoa-q-4",
-        "questionId": "q-8758",
-        "question": "Implement a CGOA wrapper for a C library function that, given a key string, returns a heap-allocated JSON record: const char* get_json_record(const char* key, int* err); The function returns NULL on error; The Go binding should expose: func GetJSONRecord(key string) (string, error). Ensure that the C-allocated string is freed after conversion. Demonstrate concurrency by launching two goroutines calling GetJSONRecord concurrently. Include a C header, a minimal C implementation, the Go binding, and a small program that runs in parallel?",
+        "questionId": "q-18399",
+        "question": "Design a CGOA wrapper for a C function that streams data blocks and reports per-block stats through a callback. The C side allocates a JSON per block using malloc and Go must free it. Use a trampoline with a Go handle to deliver stats to a Go callback without exporting Go pointers to C. Go binding: StreamWithStats(blocks [][]byte, onStat func(Stats) error) (string, error). Include a worker-pool example to handle backpressure and memory ownership?",
         "type": "single",
         "options": [
           {
             "id": "a",
-            "text": "Wrap the C function with CGO, converting the returned C string with C.GoString and freeing memory with C.free. Use C.CString for the input, ensure errors propagate via int* err, and protect concurrent",
-            "isCorrect": true
-          },
-          {
-            "id": "b",
-            "text": "Explain how you'd implement a CGOA wrapper for verify_signatures using a bounded worker pool. Pass blocks and signatures to C, receive malloc-allocated JSON, convert to Go string, and free memory via",
+            "text": "A strong answer outlines: use //export to route progress_cb to Go, map per-call state with a cgo.Handle, convert C messages with C.GoString and free C buffers, spawn a Go goroutine to forward events i",
             "isCorrect": false
           },
           {
+            "id": "b",
+            "text": "This design uses a CGO trampoline with Go handles to safely deliver stats from C to Go without exporting Go pointers to C. The C side allocates a JSON string per block using malloc, and Go is responsible for freeing it…",
+            "isCorrect": true
+          },
+          {
             "id": "c",
-            "text": "Use a C mutex to guard a simple in‑memory map. For PutValue, allocate C strings with C.CString and free with C.free. For GetValue, call kv_get, check found==1, copy with C.GoString, then kv_free_value",
+            "text": "StartStream wraps a C streaming API. Convert blocks to a C array, pass a progress callback that forwards per-block progress to Go, and provide a cancel flag linked to Go's context so C can abort mid-s",
             "isCorrect": false
           },
           {
             "id": "d",
-            "text": "Binding should declare the C header in a preamble, implement HelloWorld() (string, error) that calls C.hello_world(), checks for nil, and returns C.GoString(c). No memory management is required since",
+            "text": "Maintain a map[uintptr]EventHandler with a mutex; generate a unique handle per RegisterEvents call and pass it as 'user' to C. Export a Go callback (//export) that converts the C string via C.GoString",
             "isCorrect": false
           }
         ],
-        "explanation": "## Why This Is Asked\n\nTests memory ownership between C and Go, error propagation, and concurrent usage of a CGO binding.\n\n## Key Concepts\n\n- CGO memory ownership and freeing conventions\n- C string handling with C.GoString and C.free\n- Error propagation through an int* err pattern\n- Safe concurrent calls from multiple goroutines\n\n## Code Example\n\n```c\n// json.h\nconst char* get_json_record(const char* key, int* err);\n```\n\n```c\n// json.c (minimal implementation)\n#include <stdlib.h>\n#include <string.h>\n#include \"json.h\"\n\nconst char* get_json_record(const char* key, int* err){\n  if(!key){ if(err) *err = 1; return NULL; }\n  const char* json = \"{\\\"key\\\":\\\"value\\\"}\";\n  char* buf = (char*)malloc(strlen(json) + 1);\n  if(!buf){ if(err) *err = 2; return NULL; }\n  strcpy(buf, json);\n  if(err) *err = 0;\n  return buf; // caller must free\n}\n```\n\n```go\n// json_bind.go\npackage main\n\n/*\n#include \"json.h\"\n*/\nimport \"C\"\nimport (\n  \"fmt\"\n  \"sync\"\n  \"unsafe\"\n)\n\nfunc GetJSONRecord(key string) (string, error) {\n  ck := C.CString(key)\n  defer C.free(unsafe.Pointer(ck))\n  var err C.int\n  cstr := C.get_json_record(ck, &err)\n  if cstr == nil {\n    return \"\", fmt.Errorf(\"C error %d\", int(err))\n  }\n  s := C.GoString(cstr)\n  C.free(unsafe.Pointer(cstr))\n  return s, nil\n}\n\nfunc main() {\n  var wg sync.WaitGroup\n  wg.Add(2)\n  go func(){ defer wg.Done(); if s, e := GetJSONRecord(\"alpha\"); e == nil { println(s) } }()\n  go func(){ defer wg.Done(); if s, e := GetJSONRecord(\"beta\"); e == nil { println(s) } }()\n  wg.Wait()\n}\n```\n\n## Follow-up Questions\n\n- How would you adapt this for streaming large JSON records without duplicating memory?\n- How would you add timeout handling for CGO calls in Go?",
-        "difficulty": "beginner"
+        "explanation": "## Why This Is Asked\nThis question tests CGO callback safety, cross-language memory ownership, and streaming backpressure handling—critical skills for building high-performance Go/C interop layers.\n\n## Key Concepts\n- **CGO Trampolines & Go Handles**: Enable safe callbacks from C into Go without exporting Go pointers\n- **Cross-Language Memory Ownership**: C malloc must be matched with C free (via C.free), not Go garbage collection\n- **Thread Safety**: Callbacks from C may occur on arbitrary threads; synchronization is required\n- **Backpressure**: Worker pools limit concurrent processing to prevent memory exhaustion during streaming\n\n## Code Example\n```c\n// C header\ntypedef void(*stat_cb_t)(const char* json, void* ctx);\nint stream_blocks(const uint8_t** blocks, const size_t* lengths, size_t n, stat_cb_t cb, void* cb_ctx);\n```\n\n```go\n// Go binding\ntype Stats struct {\n    Index    int\n    Size     int\n    Checksum uint64\n}\n\nfunc StreamWithStats(blocks [][]byte, onStat func(Stats) error) (string, error) {\n    // 1. Convert [][]byte to C-compatible pointers\n    // 2. Create Go handle for callback (runtime_newhandle)\n    // 3. Register trampoline that uses handle to invoke onStat\n    // 4. Use worker pool to handle backpressure\n    // 5. Free malloc'd JSON after each callback\n}\n```\n\nThe worker pool example uses a bounded channel as a semaphore to limit in-flight blocks, applying backpressure when the C side streams faster than Go can process.",
+        "difficulty": "intermediate"
       },
       {
         "id": "cgoa-q-5",
-        "questionId": "q-12542",
-        "question": "Design a CGOA-based wrapper for a C event-driven API. The C library exposes:\n- void register_event_cb(void (*cb)(int event_id, const char* message, void* ctx), void* ctx);\n- void emit_event(int event_id, const char* message);\nProvide a Go binding exposing StartEventStream(callback func(Event)) error, where Event is type struct { ID int; Message string }. The wrapper must support multiple concurrent streams, deliver events in a thread-safe manner, manage memory for C-allocated strings, and support clean shutdown. Include a header, a minimal C implementation (allocating messages with malloc and freeing in Go), a Go binding using CGO, and a small Go program that starts 4 streams and prints events?",
+        "questionId": "q-6751",
+        "question": "CGOA Binding: Implement a CGOA wrapper for a C function with signature void compute_chunk(const float* data, size_t n, void (*cb)(const float* chunk, size_t len, void* user), void* user, int terminate); Terminate can be signaled by setting terminate to 1. Expose a Go API:\n\nfunc ComputeChunks(data []float64, chunkSize int) (<-chan []float64, func())\n\n- The binding should launch processing in a goroutine, deliver each chunk as a new slice to the channel, support cancellation, ensure multiple concurrent calls from different goroutines do not race on global state, and clean up the C resources properly. Provide C header, C impl, Go binding, and a sample main that runs two ComputeChunks calls concurrently?",
         "type": "single",
         "options": [
           {
             "id": "a",
-            "text": "This design uses a CGO trampoline with Go handles to safely deliver stats from C to Go without exporting Go pointers to C. The C side allocates a JSON string per block using malloc, and Go is responsible for freeing it…",
+            "text": "Use a two-pass approach: first call format_report(name, data, n, NULL, 0) to obtain required size, then allocate a C buffer of that size and call again. On success, use C.GoString to convert to Go, th",
             "isCorrect": false
           },
           {
             "id": "b",
-            "text": "Implement a CGOA bridge using a registry of Go callbacks indexed by a handle. The C side stores a trampoline cb that calls back into Go via a CGO-exported function, routing via a per-handle channel. U",
-            "isCorrect": true
-          },
-          {
-            "id": "c",
-            "text": "Create a CGO wrapper that maps each Go task submission to a unique channel handle, using a CGO-exported callback function that retrieves the channel from a map and sends the result back through Go's channel system.",
-            "isCorrect": false
-          },
-          {
-            "id": "d",
-            "text": "Use a CGO bridge with a Go channel per listener, store channels via a cgo.Handle, pass the handle as ctx to C, export a Go callback GoCb(int, const char*) and forward to the respective channel. Provide build instruction…",
-            "isCorrect": false
-          }
-        ],
-        "explanation": "## Why This Is Asked\nTests ability to design a safe cross-language callback bridge, handling lifetime, concurrency, and memory ownership across Go and C.\n\n## Key Concepts\n- CGO callback wiring and trampolines\n- cgo.Handle for passing Go values to C\n- thread-safety and concurrent streams\n- memory ownership: C malloc vs Go GoString + free\n- lifecycle: registration, delivery, and cleanup\n\n## Code Example\n```c\n// Minimal header for the wrapper (example)\nvoid register_event_cb(void (*cb)(int, const char*, void*), void* ctx);\nvoid emit_event(int id, const char* msg);\n```\n```go\n// Go binding skeleton using CGO\npackage main\nimport \"C\"\n//export goEventCallback\nfunc goEventCallback(id C.int, msg *C.char, ctx unsafe.Pointer) {\n  // convert and dispatch to Go callback via handle\n}\n```\n\n## Follow-up Questions\n- How would you handle backpressure if events flood in?\n- How to benchmark throughput and latency of callbacks across CGO?",
-        "difficulty": "intermediate"
-      },
-      {
-        "id": "cgoa-q-6",
-        "questionId": "q-30172",
-        "question": "Design a CGOA wrapper for a C function that processes TLV blocks in batches. API: int process_tlv_batch(const uint8_t** blocks, size_t n, size_t block_len, char** out_json); out_json is malloc'ed JSON of [{\\\"idx\\\":i,\\\"type\\\":t,\\\"len\\\":l,\\\"payload\\\":base64}]. Provide header and minimal C impl for TLV validation. Go binding exposes TLVBatch(blocks [][]byte) (string, error). A Go worker-pool streams blocks, validates TLV in Go, aggregates per-block digests, and computes a batch SHA-256; ensure proper memory ownership and error propagation?",
-        "type": "single",
-        "options": [
-          {
-            "id": "a",
-            "text": "Design a CGOA binding for a C streaming decompressor that processes input in chunks and reports progress via a Go callback. Provide a C header with decompress_chunk(..., void (*progress)(size_t, void*",
-            "isCorrect": false
-          },
-          {
-            "id": "b",
-            "text": "Implement a CGO wrapper around a C API: process_vector(const double* in, size_t n, void(*prog)(int, void*), void* ctx, char** out_json). In Go, expose Start(vec []float64) (string, error) and StartBat",
-            "isCorrect": false
-          },
-          {
-            "id": "c",
-            "text": "The ideal answer outlines: a C header and a minimal impl for process_tlv_batch validating TLV (type 1 byte, length 4 bytes, payload) and returning malloc'ed JSON; a Go binding that constructs the bloc",
-            "isCorrect": true
-          },
-          {
-            "id": "d",
-            "text": "Offer a CGOA wrapper for a C function that processes a large double array in fixed-size chunks, reporting per-chunk progress via a callback and returning a heap-allocated JSON with per-chunk results a",
-            "isCorrect": false
-          }
-        ],
-        "explanation": "## Why This Is Asked\nTests nuanced CGO ownership, cross-language error reporting, and streaming concurrency.\n\n## Key Concepts\n- Memory ownership across C/Go boundaries\n- Safe Go<->C array construction\n- Error propagation in CGO wrappers\n- Worker pool streaming with deterministic memory frees\n\n## Code Example\n```c\n// Header\nint process_tlv_batch(const uint8_t** blocks, size_t n, size_t block_len, char** out_json);\n```\n\n```go\n// Binding sketch: convert Go []byte blocks to C array, call process_tlv_batch, free out_json\n```\n\n## Follow-up Questions\n- How would you handle partial failures within a batch?\n- How to parallelize safely across multiple batches without double-freeing memory?",
-        "difficulty": "advanced"
-      },
-      {
-        "id": "cgoa-q-7",
-        "questionId": "q-21736",
-        "question": "Design a CGOA wrapper for a C function that processes n binary blocks in parallel and reports per-block results via a callback. C API: void process_blocks_async(const void** blocks, const size_t* lengths, size_t n, void(*cb)(size_t idx, const char* json, void* user), void* user); The Go binding should expose DispatchBlocks(blocks [][]byte) (<-chan string, error) delivering per-block JSON, with ownership: C malloc'd json freed after sending into channel. Include memory safety, error propagation, and cancellation support via context?",
-        "type": "single",
-        "options": [
-          {
-            "id": "a",
-            "text": "Implement a C header and minimal implementation for process_blocks_async. Pass blocks as an array of pointers and lengths from Go via CGO, and bridge the callback into Go using an exported Go callback function that send…",
-            "isCorrect": true
-          },
-          {
-            "id": "b",
-            "text": "To implement this, use CGO with //export to route chunk_cb into Go, copy each C chunk into a Go slice, and send on a channel. Store the Go channel in a cgo.Handle to keep it alive, and provide a cance",
-            "isCorrect": false
-          },
-          {
-            "id": "c",
-            "text": "To solve it, implement reverse_string to write into a provided buffer and return written length; in Go, allocate a buffer of len(s)+1, pass its pointer via CGO, then slice to the written length and co",
-            "isCorrect": false
-          },
-          {
-            "id": "d",
-            "text": "Use CGO to wrap reverse_inplace with a Go helper that copies s to a C buffer (C.CString), defers C.free, calls C.reverse_inplace, and returns C.GoString. In main, spawn two goroutines with distinct st",
-            "isCorrect": false
-          }
-        ],
-        "explanation": "## Why This Is Asked\nTests cross-language async design, memory ownership, and error propagation in CGO.\n\n## Key Concepts\n- CGO callbacks from C to Go and lifetime guarantees\n- Correctly freeing C-allocated strings from Go\n- Streaming results via channels with backpressure and cancellation\n- Robust error propagation across language boundaries\n\n## Code Example\n```c\n// header: cgob_blocks.h\nvoid process_blocks_async(const void** blocks, const size_t* lengths, size_t n, void(*cb)(size_t idx, const char* json, void* user), void* user);\n```\n```go\n// binding.go\npackage main\n\n/*\n#include \"cgob_blocks.h\"\n#include <stdlib.h>\n\ntypedef struct {\n    size_t idx;\n    const char* json;\n} CallbackData;\n\nextern void goCallback(size_t idx, const char* json, void* user);\n\nstatic void cgo_callback_wrapper(size_t idx, const char* json, void* user) {\n    goCallback(idx, json, user);\n}\n\nstatic void process_blocks_wrapper(const void** blocks, const size_t* lengths, size_t n, void* user) {\n    process_blocks_async(blocks, lengths, n, cgo_callback_wrapper, user);\n}\n*/\nimport \"C\"\nimport (\n    \"context\"\n    \"sync\"\n    \"unsafe\"\n)\n\ntype result struct {\n    idx  int\n       json string\n    err  error\n}\n\nfunc DispatchBlocks(blocks [][]byte) (<-chan string, error) {\n    if len(blocks) == 0 {\n        return nil, nil\n    }\n\n    n := len(blocks)\n    cBlocks := make([]*C.void, n)\n    cLengths := make([]C.size_t, n)\n\n    for i, block := range blocks {\n        if len(block) > 0 {\n            cBlocks[i] = unsafe.Pointer(&block[0])\n        }\n        cLengths[i] = C.size_t(len(block))\n    }\n\n    ctx, cancel := context.WithCancel(context.Background())\n    results := make(chan string, n)\n    errCh := make(chan error, 1)\n\n    var wg sync.WaitGroup\n    wg.Add(1)\n\n    go func() {\n        defer wg.Done()\n        defer close(results)\n\n        C.process_blocks_wrapper(\n            &cBlocks[0],\n            &cLengths[0],\n            C.size_t(n),\n            unsafe.Pointer(&resultCtx{ctx: ctx, results: results, cancel: cancel}),\n        )\n    }()\n\n    go func() {\n        wg.Wait()\n        close(errCh)\n    }()\n\n    return results, nil\n}\n\ntype resultCtx struct {\n    ctx    context.Context\n    results chan<- string\n    cancel context.CancelFunc\n}\n\n//export goCallback\nfunc goCallback(idx C.size_t, json *C.char, user unsafe.Pointer) {\n    ctxPtr := (*resultCtx)(user)\n\n    if ctxPtr.ctx.Err() != nil {\n        return\n    }\n\n    if json == nil {\n        return\n    }\n\n    result := C.GoString(json)\n    C.free(unsafe.Pointer(json))\n\n    select {\n    case ctxPtr.results <- result:\n    case <-ctxPtr.ctx.Done():\n        ctxPtr.cancel()\n    }\n}\n```\n\n## Key Design Decisions\n\n1. **Pointer Handling**: Blocks are passed as array of pointers with their lengths, maintaining zero-copy semantics from Go to C\n\n2. **Memory Ownership**: C-allocated JSON strings are freed via C.free after converting to Go string, ensuring no memory leaks\n\n3. **Cancellation**: Context cancellation enables early termination; callback checks ctx.Err() before sending\n\n4. **Backpressure**: Buffered channel (size n) prevents unbounded memory growth\n\n5. **Thread Safety**: sync.WaitGroup ensures proper cleanup before function return",
-        "difficulty": "intermediate"
-      },
-      {
-        "id": "cgoa-q-8",
-        "questionId": "q-16358",
-        "question": "Design a CGOA wrapper for a C library implementing a low-latency in-memory key-value store with optional disk-backed snapshots. The C API is:\n- int kv_store_open(const char* path, void** handle);\n- int kv_store_put(void* handle, const char* key, const char* value);\n- int kv_store_get(void* handle, const char* key, char** out_value_json);\n- int kv_store_close(void* handle);\nProvide a header, a minimal C implementation (using malloc for out_value_json), a Go binding exposing OpenKV(path string) (KVStore, error), Put(key, value string) error, Get(key string) (string, error), and Close() error, plus a Go worker pool that processes batches of operations concurrently. Ensure memory ownership, error reporting, and thread-safety across CGO boundaries?",
-        "type": "single",
-        "options": [
-          {
-            "id": "a",
-            "text": "Use CGO to fetch the thread pool with get_thread_pool() on the current thread, then pool_alloc(p, n) to reserve memory, wrapping the C pointer as a Go slice via unsafe.Slice. Never pass Go pointers to C functions; only…",
-            "isCorrect": false
-          },
-          {
-            "id": "b",
-            "text": "OpenKV(path string) opens the store and stores the returned C handle. Put(key, value string) error converts both key and value to C strings, calls kv_store_put, then frees the temporary C strings. Get(key string) (strin…",
+            "text": "Use a per-call handle to map C callbacks to a Go channel. Provide a C wrapper that accepts a callback and a void* user; in Go, allocate a channel, wrap it with runtime/cgo.NewHandle, and pass the hand",
             "isCorrect": true
           },
           {
@@ -269,97 +179,7 @@
           },
           {
             "id": "d",
-            "text": "Implement FormatMessage using a resize loop. For size in [128,256,512,1024]: allocate buf, cname := C.CString(name); defer C.free(unsafe.Pointer(cname)); n := C.format_message(cname, (*C.char)(unsafe.",
-            "isCorrect": false
-          }
-        ],
-        "explanation": "## Why This Is Asked\nThis question tests practical CGO memory ownership, error mapping, and thread-safety in a real-world persistent storage scenario.\n\n## Key Concepts\n- CGO memory ownership and malloc/free semantics\n- Error code translation to Go errors\n- Thread-safety across CGO calls using a mutex\n- Go interface design for Open/Put/Get/Close operations\n- Disk-backed snapshots and atomic commits\n\n## Code Example\n```c\n// C header\n#ifndef KV_STORE_H\n#define KV_STORE_H\n\n#include <stdint.h>\n\nint kv_store_open(const char* path, void** handle);\nint kv_store_put(void* handle, const char* key, const char* value);\nint kv_store_get(void* handle, const char* key, char** out_value_json);\nint kv_store_close(void* handle);\n\n#endif // KV_STORE_H\n```\n\n```c\n// C implementation (minimal)\n#include <stdlib.h>\n#include <string.h>\n#include \"kv_store.h\"\n\ntypedef struct {\n    char* data;\n} kv_store_t;\n\nint kv_store_open(const char* path, void** handle) {\n    kv_store_t* store = malloc(sizeof(kv_store_t));\n    if (!store) return -1;\n    store->data = NULL;\n    *handle = store;\n    return 0;\n}\n\nint kv_store_put(void* handle, const char* key, const char* value) {\n    // Minimal implementation\n    return 0;\n}\n\nint kv_store_get(void* handle, const char* key, char** out_value_json) {\n    *out_value_json = malloc(256);\n    if (!*out_value_json) return -1;\n    strcpy(*out_value_json, \"{}\");\n    return 0;\n}\n\nint kv_store_close(void* handle) {\n    free(handle);\n    return 0;\n}\n```\n\n```go\n// Go binding\npackage kvstore\n\n// #include \"kv_store.h\"\n// #include <stdlib.h>\nimport \"C\"\nimport (\n    \"errors\"\n    \"sync\"\n    \"unsafe\"\n)\n\ntype KVStore struct {\n    handle unsafe.Pointer\n    mu     sync.RWMutex\n}\n\nfunc OpenKV(path string) (*KVStore, error) {\n    var handle *C.void\n    cPath := C.CString(path)\n    defer C.free(unsafe.Pointer(cPath))\n\n    ret := C.kv_store_open(cPath, &handle)\n    if ret != 0 {\n        return nil, errors.New(\"failed to open KV store\")\n    }\n    return &KVStore{handle: handle}, nil\n}\n\nfunc (k *KVStore) Put(key, value string) error {\n    k.mu.Lock()\n    defer k.mu.Unlock()\n\n    cKey := C.CString(key)\n    cValue := C.CString(value)\n    defer C.free(unsafe.Pointer(cKey))\n    defer C.free(unsafe.Pointer(cValue))\n\n    ret := C.kv_store_put(k.handle, cKey, cValue)\n    if ret != 0 {\n        return errors.New(\"failed to put value\")\n    }\n    return nil\n}\n\nfunc (k *KVStore) Get(key string) (string, error) {\n    k.mu.RLock()\n    defer k.mu.RUnlock()\n\n    cKey := C.CString(key)\n    defer C.free(unsafe.Pointer(cKey))\n\n    var outValue *C.char\n    ret := C.kv_store_get(k.handle, cKey, &outValue)\n    if ret != 0 {\n        return \"\", errors.New(\"failed to get value\")\n    }\n    defer C.free(unsafe.Pointer(outValue))\n\n    return C.GoString(outValue), nil\n}\n\nfunc (k *KVStore) Close() error {\n    k.mu.Lock()\n    defer k.mu.Unlock()\n\n    ret := C.kv_store_close(k.handle)\n    k.handle = nil\n    if ret != 0 {\n        return errors.New(\"failed to close KV store\")\n    }\n    return nil\n}\n```\n\n```go\n// Worker pool for batch processing\ntype Operation struct {\n    Key   string\n    Value string\n    Op    string // \"put\" or \"get\"\n}\n\ntype WorkerPool struct {\n    workers  int\n    store    *KVStore\n    jobs     chan Operation\n    results  chan string\n    wg       sync.WaitGroup\n}\n\nfunc NewWorkerPool(store *KVStore, workers int) *WorkerPool {\n    return &WorkerPool{\n        store:   store,\n        workers: workers,\n        jobs:    make(chan Operation, 1000),\n        results: make(chan string, 1000),\n    }\n}\n\nfunc (wp *WorkerPool) Start() {\n    for i := 0; i < wp.workers; i++ {\n        wp.wg.Add(1)\n        go func() {\n            defer wp.wg.Done()\n            for op := range wp.jobs {\n                var result string\n                var err error\n                switch op.Op {\n                case \"put\":\n                    err = wp.store.Put(op.Key, op.Value)\n                case \"get\":\n                    result, err = wp.store.Get(op.Key)\n                }\n                if err == nil {\n                    wp.results <- result\n                }\n            }\n        }()\n    }\n}\n\nfunc (wp *WorkerPool) Submit(op Operation) {\n    wp.jobs <- op\n}\n\nfunc (wp *WorkerPool) Close() {\n    close(wp.jobs)\n    wp.wg.Wait()\n    close(wp.results)\n}\n```\n\n## Critical Considerations\n- **Memory Ownership**: Go allocates C strings via C.CString() and must explicitly free them. C allocates out_value_json via malloc, so Go must call C.free() to prevent leaks.\n- **Thread-Safety**: The mutex protects all CGO calls, as C libraries are typically not thread-safe by default.\n- **Error Handling**: C error codes (non-zero returns) are translated to Go errors for idiomatic error handling.",
-        "difficulty": "advanced"
-      },
-      {
-        "id": "cgoa-q-9",
-        "questionId": "q-23570",
-        "question": "Design a CGOA wrapper for a C function that streams binary data and invokes a callback per chunk. C API: int process_stream(const uint8_t* data, size_t total_len, size_t chunk_size, void (*chunk_cb)(size_t idx, const uint8_t* chunk, size_t len, void* user), void* user); The wrapper should expose StreamProcess(data []byte, chunkSize int) (string, error), returning a malloc-allocated JSON describing per-chunk sizes and a final checksum. Provide a header, a minimal C impl, a Go binding, and a Go program that feeds data in parallel via a worker pool while guaranteeing memory ownership and no CGO pitfalls?",
-        "type": "single",
-        "options": [
-          {
-            "id": "a",
-            "text": "Bridge via a trampoline: per-stream user_data handles, Go exported callback, copy C strings with C.GoString and free C memory. Use a map[uintptr]*stream to route lines to the correct channel, and Stop",
-            "isCorrect": false
-          },
-          {
-            "id": "b",
-            "text": "I would implement a CGO bridge using a Go callback registry with a cgo.Handle, exposing a C trampoline that calls back into Go via an exported function. The C side never hands Go pointers; chunks are",
-            "isCorrect": true
-          },
-          {
-            "id": "c",
-            "text": "## Solution: CGO Wrapper for Streaming C API This solution demonstrates how to use CGO to bind a C streaming API with callback-based data delivery. The Go binding converts the C callback into a Go function, routing each…",
-            "isCorrect": false
-          },
-          {
-            "id": "d",
-            "text": "Describe implementing a CGOA wrapper for a C function parse_log_batch(const char** logs, size_t n, char** out_json); Provide header, a minimal C implementation, a Go binding exposing ParseLogBatch(log",
-            "isCorrect": false
-          }
-        ],
-        "explanation": "## Why This Is Asked\nAssesses CGO boundary discipline: safe callback bridging, memory ownership, and streaming with concurrency.\n\n## Key Concepts\n- Avoid Go pointers in C; use a handle registry (cgo.Handle) and an exported Go callback.\n- Implement a C trampoline to invoke Go code without leaking memory.\n- Manage final JSON lifetime and cleanup to prevent leaks across boundaries.\n- Backpressure and worker-pool integration when streaming large data.\n\n## Code Example\n```javascript\n// header (C)\nint process_stream(const uint8_t* data, size_t total_len, size_t chunk_size, void (*chunk_cb)(size_t idx, const uint8_t* chunk, size_t len, void* user), void* user);\n```\n\n```javascript\n// Go binding sketch\n// func StreamProcess(data []byte, chunkSize int) (string, error) { ... }\n```\n\n```javascript\n// Go worker pool sketch\n// go run main.go\n```\n\n## Follow-up Questions\n- How would you extend to multiple simultaneous streams without callback contention?\n- What are the risks if process_stream calls callbacks on non-Go threads?",
-        "difficulty": "advanced"
-      },
-      {
-        "id": "cgoa-q-10",
-        "questionId": "q-7344",
-        "question": "Design a CGOA wrapper for a C library that uses reference-counted resource_t handles. API: resource_t* resource_create(); void resource_acquire(resource_t*); void resource_release(resource_t*); int resource_do(resource_t*, const char* cmd). Expose in Go: type Resource struct{ p *C.resource_t; mu sync.Mutex; closed bool }; NewResource() (*Resource, error); Do(cmd string) error; Close() error. Use finalizers and per-handle ref counts to allow safe concurrent Do calls across goroutines. Include header/impl, Go binding, and a small program that runs two Resources in parallel?",
-        "type": "single",
-        "options": [
-          {
-            "id": "a",
-            "text": "I would implement a CGOA binding that registers a CGO-exported callback, streams each json_chunk from stream_pca_all into a Go channel, and concatenates into a final JSON. Ownership: on each callback,",
-            "isCorrect": false
-          },
-          {
-            "id": "b",
-            "text": "Wrap resource_t with a Go struct { p *C.resource_t; mu sync.Mutex; closed bool }. NewResource calls resource_create(); Do(cmd string) uses a C string and calls resource_do; Close() calls resource_rele",
-            "isCorrect": true
-          },
-          {
-            "id": "c",
-            "text": "Design a CGOA binding for a C key-value store API with an opaque handle. The C API: kv_open, kv_put, kv_get (allocates out_value), kv_free_string, kv_close. Go binding: type KVStore struct{ p *C.KVSto",
-            "isCorrect": false
-          },
-          {
-            "id": "d",
-            "text": "Design a CGO wrapper for a C streaming parser that processes binary packets in chunks and reports per-chunk metrics via a C callback. Expose a Go API with the following signatures: - `StartStream(cb func(string)) (Handl…",
-            "isCorrect": false
-          }
-        ],
-        "explanation": "## Why This Is Asked\nTests CGO lifetime management, thread safety, and ref counting for shared C resources.\n\n## Key Concepts\n- CGO ownership and memory lifetime\n- Per-handle reference counting\n- Go finalizers and deterministic Close\n- Error translation from C to Go\n\n## Code Example\n```c\ntypedef struct resource_t resource_t;\nresource_t* resource_create();\nvoid resource_acquire(resource_t* r);\nvoid resource_release(resource_t* r);\nint resource_do(resource_t* r, const char* cmd);\n```\n\n```go\ntype Resource struct {\n  p *C.resource_t\n  mu sync.Mutex\n  closed bool\n}\n```\n\n```go\n// additional binding skeleton (pseudo)\n```\n\n## Follow-up Questions\n- How would you propagate errors from resource_do to Go error values?\n- How would you extend to a resource pool with deterministic lifecycle?",
-        "difficulty": "beginner"
-      },
-      {
-        "id": "cgoa-q-11",
-        "questionId": "q-6751",
-        "question": "CGOA Binding: Implement a CGOA wrapper for a C function with signature void compute_chunk(const float* data, size_t n, void (*cb)(const float* chunk, size_t len, void* user), void* user, int terminate); Terminate can be signaled by setting terminate to 1. Expose a Go API:\n\nfunc ComputeChunks(data []float64, chunkSize int) (<-chan []float64, func())\n\n- The binding should launch processing in a goroutine, deliver each chunk as a new slice to the channel, support cancellation, ensure multiple concurrent calls from different goroutines do not race on global state, and clean up the C resources properly. Provide C header, C impl, Go binding, and a sample main that runs two ComputeChunks calls concurrently?",
-        "type": "single",
-        "options": [
-          {
-            "id": "a",
-            "text": "Bridge Go and C with CGO using a trampoline callback; copy the malloc-allocated JSON into a Go string and call free_json from C after transfer; implement a per-frame latency accumulator in a worker po",
-            "isCorrect": false
-          },
-          {
-            "id": "b",
-            "text": "Implement a C Vec with malloc/realloc, expose vec_new, vec_push, vec_sum, vec_free. In Go, wrap as type VecHandle { cvec *C.Vec; mu sync.Mutex }; func NewVec() *VecHandle; func (v *VecHandle) Push(x i",
-            "isCorrect": false
-          },
-          {
-            "id": "c",
-            "text": "Use a per-call handle to map C callbacks to a Go channel. Provide a C wrapper that accepts a callback and a void* user; in Go, allocate a channel, wrap it with runtime/cgo.NewHandle, and pass the hand",
-            "isCorrect": true
-          },
-          {
-            "id": "d",
-            "text": "Implement a CGOA wrapper that fills a preallocated buffer with a JSON array of booleans. Go passes a []bool, converts to C.int[], allocates a 256-byte buffer, calls render_flags_json, checks err, conv",
+            "text": "A strong answer outlines: use //export to route progress_cb to Go, map per-call state with a cgo.Handle, convert C messages with C.GoString and free C buffers, spawn a Go goroutine to forward events i",
             "isCorrect": false
           }
         ],
@@ -367,319 +187,49 @@
         "difficulty": "advanced"
       },
       {
-        "id": "cgoa-q-12",
-        "questionId": "q-5923",
-        "question": "CGOA Binding: Async C Callback to Go? You have a C API: typedef void (*cb_t)(int status, const char* message, void* user); void start_job(int payload, cb_t cb, void* user); Design a CGOA wrapper that exposes RunJob(payload int) (string, error) which starts a job and returns the final status message when the C callback fires. Provide a minimal C header and glue that simulates asynchrony, and explain how to map each Go call to a unique ID, bridge the callback to Go without passing Go pointers to C, and manage memory for C strings?",
+        "id": "cgoa-q-6",
+        "questionId": "q-22317",
+        "question": "Design a CGOA wrapper for a C library that streams live market data blocks per symbol via a callback. The C API exposes: typedef void (*block_cb)(const void* data, size_t len, void* user); int start_market_stream(const char* symbol, block_cb cb, void* user); void stop_market_stream(void); char* get_summary_json(void); The wrapper must provide: 1) a header and minimal C impl that passes blocks to the Go callback and returns a malloc-allocated summary JSON; memory ownership clear; 2) a Go binding exposing StreamMarket(symbol string) (<-chan []byte, <-chan error) via CGO; 3) a Go program that runs a fixed worker pool subscribing to multiple symbols, processes blocks, propagates errors, and ensures proper shutdown and summary JSON cleanup?",
         "type": "single",
         "options": [
           {
             "id": "a",
-            "text": "Design a CGOA wrapper where C streams per-block patch results via a callback and finalizes with a summary JSON. Key points: header defines the callback type; C impl builds per-block JSON chunks with p",
-            "isCorrect": false
-          },
-          {
-            "id": "b",
-            "text": "Use a cgo binding that passes input via C.CBytes, calls C.compress_block, copies the malloc'ed buffer into a Go slice with C.GoBytes, then frees via C.free. Implement a worker pool that feeds multiple",
-            "isCorrect": false
-          },
-          {
-            "id": "c",
-            "text": "OpenStore calls kv_open and returns an error if the int* err is nonzero. Get calls kv_get; if non-null, convert with C.GoString and then free the C string; if null, return the error. Close calls kv_cl",
-            "isCorrect": false
-          },
-          {
-            "id": "d",
-            "text": "Use a per-call opaque handle with a Go callback bridged via //export. RunJob generates a unique ID, stores a channel in a sync.Map, and passes the ID as user data to C.start_job. The C callback retrieves the ID, looks u…",
-            "isCorrect": true
-          }
-        ],
-        "explanation": "## Why This Is Asked\nThis tests the ability to bridge a C asynchronous API into Go, focusing on safe callback routing, memory ownership, and CGO compliance.\n\n## Key Concepts\n- CGO callbacks with //export directives\n- Memory management: proper freeing of C strings\n- Thread safety: per-call handles and sync.Map\n- Go pointer passing restrictions in CGO\n- Preventing garbage collection and pointer escapes\n\n## Code Example\n```c\n// header\ntypedef void (*cb_t)(int status, const char* message, void *user);\nvoid start_job(int payload, cb_t cb, void *user);\n```\n\n```go\n// A minimal bridge would include a unique ID system, channel mapping,\n// and proper memory management for C-to-Go string conversion.\n```",
-        "difficulty": "intermediate"
-      },
-      {
-        "id": "cgoa-q-13",
-        "questionId": "q-20233",
-        "question": "Design a CGOA wrapper for a C function that processes an array of audio frames and reports per frame stats on completion via a callback, returning a malloc allocated JSON string with per frame loudness and a checksum. Provide 1) a C header and minimal C implementation (out_json allocated with malloc, freed by caller), 2) a Go binding exposing ProcessAudioBlocks(blocks [][]float32) (string, error) via CGO, 3) a Go program that streams frames using a worker pool and collects per block stats, with proper memory ownership and error propagation?",
-        "type": "single",
-        "options": [
-          {
-            "id": "a",
-            "text": "Bridge via a trampoline: per-stream user_data handles, Go exported callback, copy C strings with C.GoString and free C memory. Use a map[uintptr]*stream to route lines to the correct channel, and Stop",
-            "isCorrect": false
-          },
-          {
-            "id": "b",
-            "text": "CGOA wrapper bridges a C audio processor that returns JSON via malloc and a progress callback to Go. It uses a trampoline to forward progress into a Go channel, streams frames with a worker pool, conv",
-            "isCorrect": true
-          },
-          {
-            "id": "c",
-            "text": "Use a cgo binding that passes input via C.CBytes, calls C.compress_block, copies the malloc'ed buffer into a Go slice with C.GoBytes, then frees via C.free. Implement a worker pool that feeds multiple",
-            "isCorrect": false
-          },
-          {
-            "id": "d",
-            "text": "Map each C session_open to a dedicated Go channel. The C callback signature (session*, const char* topic, const uint8_t* payload, size_t len, void* user) is bridged with a //export function that reads",
-            "isCorrect": false
-          }
-        ],
-        "explanation": "## Why This Is Asked\nTests ability to bridge C callbacks to Go, manage cross language memory, and design a concurrent streaming API for audio data.\n\n## Key Concepts\n- CGO memory ownership and free semantics\n- C -> Go callbacks and trampoline wrappers\n- Concurrency: worker pool, per-frame metrics, error propagation\n\n## Code Example\n```c\n// header example (conceptual)\nchar* process_audio_frames(const float* frames, size_t nframes, void (*progress)(size_t, void*), char** out_json);\n```\n```go\n// binding sketch (conceptual)\nfunc ProcessAudioBlocks(blocks [][]float32) (string, error) { /* ... */ }\n```\n\n## Follow-up Questions\n- How would you safely dispose of callbacks if the Go garbage collector runs?\n- How would you test for memory leaks across the CGO boundary?",
-        "difficulty": "intermediate"
-      },
-      {
-        "id": "cgoa-q-14",
-        "questionId": "q-26431",
-        "question": "Design a CGOA wrapper for a C streaming API: stream_open(url, on_block, user, handle_out); void stream_close(void* handle). on_block is invoked by a C worker thread per block. Provide: 1) a header and minimal C impl that queues blocks; 2) a Go binding exposing StreamBlocks(url) (<-chan []byte, <-chan error) with proper memory ownership (C allocates blocks; Go copies into Go buffers and frees C memory) and 3) a Go program that uses a worker pool to compute per-block digests and a batch checksum, handling shutdown and errors gracefully?",
-        "type": "single",
-        "options": [
-          {
-            "id": "a",
-            "text": "Design a CGO wrapper for a C API that processes an array and reports the result via a callback. Expose the C types and function in a header, implement a Go binding using //export to expose a Go callba",
-            "isCorrect": false
-          },
-          {
-            "id": "b",
-            "text": "Implementation strategy: use a trampoline callback in Go (//export) to push JSON into a Go channel; C allocates json with malloc and Go frees it after consumption. Bindings expose StreamBlocks(blocks",
-            "isCorrect": false
-          },
-          {
-            "id": "c",
-            "text": "Implement a CGOA wrapper for a C streaming API with the signature `stream_open(url, on_block, user, handle_out)` and `void stream_close(void* handle)`, where `on_block` is invoked off a C worker thread per block. Provid…",
-            "isCorrect": true
-          },
-          {
-            "id": "d",
-            "text": "Implement a CGOA wrapper where C provides a malloc'd array of Entry{key, value}. In Go, GetEntries allocates a []Entry by calling get_entries, converts each C string to Go string, copies values, and c",
-            "isCorrect": false
-          }
-        ],
-        "explanation": "## Why This Question Is Asked\n\nThis question evaluates candidates on CGO memory ownership, cross-language callbacks, and streaming backpressure in a realistic, low-latency setting.\n\n## Key Concepts\n\n- CGO callback bridging from C to Go\n- Memory ownership semantics across language boundaries\n- Thread-safety and lifecycle management\n- Error propagation across CGO calls\n- Backpressure handling between C producer and Go consumers\n\n## Follow-up Questions\n\n- How would you test for memory leaks in the C-to-Go callback path?\n- How does backpressure work when the Go consumer is slower than the C producer?\n- What happens if `stream_close` is called while blocks are still being processed?",
-        "difficulty": "advanced"
-      },
-      {
-        "id": "cgoa-q-15",
-        "questionId": "q-5768",
-        "question": "CGOA Wrapper: Wrap a C key-value store with an opaque handle. The C API is:\ntypedef struct KVStore KVStore;\nKVStore* kv_open(const char* path);\nint kv_put(KVStore*, const char* key, const char* value);\nint kv_get(KVStore*, const char* key, char** out_value);\nvoid kv_free_string(char*);\nvoid kv_close(KVStore*);\n\nExpose a Go binding:\n\ntype KVStore struct{ p *C.KVStore }\nfunc Open(path string) (*KVStore, error)\nfunc (s *KVStore) Put(key, value string) error\nfunc (s *KVStore) Get(key string) (string, error)\n\nUse a finalizer to Close; manage the C-allocated out_value with kv_free_string; allow two goroutines to concurrently Put/Get on the same store. Include a C header, a minimal C impl, the Go binding, and a small Go program that exercises two goroutines?",
-        "type": "single",
-        "options": [
-          {
-            "id": "a",
-            "text": "Allocate outputs in C via malloc for counts and edges, fill them, and call a progress callback periodically. In Go, call compute_histogram from the CGO binding, convert the C arrays to Go slices, copy",
-            "isCorrect": false
-          },
-          {
-            "id": "b",
-            "text": "Implement a CGOA wrapper for an opaque C data source. The Go API should be SubscribeSource(cfg map[string]string) (<-chan []byte, func()) which creates a ds with ds_create, applies cfg via ds_config f",
-            "isCorrect": false
-          },
-          {
-            "id": "c",
-            "text": "Design a CGOA binding for a C key-value store API with an opaque handle. The C API: kv_open, kv_put, kv_get (allocates out_value), kv_free_string, kv_close. Go binding: type KVStore struct{ p *C.KVSto",
-            "isCorrect": true
-          },
-          {
-            "id": "d",
-            "text": "CGOA wrapper bridges a C audio processor that returns JSON via malloc and a progress callback to Go. It uses a trampoline to forward progress into a Go channel, streams frames with a worker pool, conv",
-            "isCorrect": false
-          }
-        ],
-        "explanation": "## Why This Is Asked\nTests CGOA memory ownership, opaque handles, and lifetime via finalizers; ensures Go wraps C resources safely under concurrency.\n\n## Key Concepts\n- CGO memory ownership and C string lifetimes\n- opaque C handles in Go wrappers\n- runtime.SetFinalizer for resource cleanup\n- concurrency with shared C resources\n- error translation across languages\n\n## Code Example\n```c\n// kv_store.h\ntypedef struct KVStore KVStore;\nKVStore* kv_open(const char* path);\nint kv_put(KVStore*, const char* key, const char* value);\nint kv_get(KVStore*, const char* key, char** out_value);\nvoid kv_free_string(char*);\nvoid kv_close(KVStore*);\n```\n```c\n#include <stdlib.h>\n#include <string.h>\n#include \"kv_store.h\"\nstruct KVStore { /* simple in-memory placeholder */ };\nKVStore* kv_open(const char* path){ return (KVStore*)malloc(sizeof(KVStore)); }\nint kv_put(KVStore* s, const char* k, const char* v){ return 0; }\nint kv_get(KVStore* s, const char* k, char** out){ *out = NULL; return 0; }\nvoid kv_free_string(char* s){ free(s); }\nvoid kv_close(KVStore* s){ free(s); }\n```\n```go\npackage main\n/*\n#include \"kv_store.h\"\n*/\nimport \"C\"\nimport (\n  \"errors\"\n  \"runtime\"\n  \"unsafe\"\n)\ntype KVStore struct{ p *C.KVStore }\nfunc Open(path string) (*KVStore, error) { cp := C.CString(path); defer C.free(unsafe.Pointer(cp)); s := C.kv_open(cp); if s == nil { return nil, errors.New(\"open failed\") }; v := &KVStore{p: s}; runtime.SetFinalizer(v, func(v *KVStore){ v.Close() }); return v, nil }\nfunc (s *KVStore) Put(key, value string) error { ck := C.CString(key); cv := C.CString(value); defer C.free(unsafe.Pointer(ck)); defer C.free(unsafe.Pointer(cv)); if C.kv_put(s.p, ck, cv) != 0 { return errors.New(\"put failed\") }; return nil }\nfunc (s *KVStore) Get(key string) (string, error) { ck := C.CString(key); defer C.free(unsafe.Pointer(ck)); var cstr *C.char; if C.kv_get(s.p, ck, &cstr) != 0 { return \"\", errors.New(\"get failed\") }; defer C.kv_free_string(cstr); return C.GoString(cstr), nil }\nfunc (s *KVStore) Close() { if s.p != nil { C.kv_close(s.p); s.p = nil } }\n```\n\n## Follow-up Questions\n- How would you ensure thread-safety for concurrent Put/Get on same store?\n- How would you detect and prevent leaks or double-free in production usage?",
-        "difficulty": "advanced"
-      },
-      {
-        "id": "cgoa-q-16",
-        "questionId": "q-1026",
-        "question": "Design a CGOA wrapper for a C library that provides two symbols: int* generate_seq(int n) which allocates an int array of length n via malloc filled with 0..n-1, and void free_seq(int* p) to free it. Provide the C header, the Go binding using CGO, and a small Go program that concurrently requests arrays of sizes 4 and 8, validates contents, and frees them. Include exact build steps?",
-        "type": "single",
-        "options": [
-          {
-            "id": "a",
-            "text": "Use C to own the allocated memory and expose two symbols: generate_seq and free_seq. Go binds via CGO, calling into C to obtain a raw *C.int and later frees it with free_seq. Two goroutines race-safe",
-            "isCorrect": true
-          },
-          {
-            "id": "b",
-            "text": "An ideal answer shows: an opaque C ring_buffer with an internal mutex; rb_push/rb_pop lock, modify, unlock. Go wraps *ring_buffer via CGO, exposing New/Push/Pop with ownership via rb_new/rb_free. Demo",
-            "isCorrect": false
-          },
-          {
-            "id": "c",
-            "text": "Describe implementing a CGOA wrapper for a C function parse_log_batch(const char** logs, size_t n, char** out_json); Provide header, a minimal C implementation, a Go binding exposing ParseLogBatch(log",
-            "isCorrect": false
-          },
-          {
-            "id": "d",
-            "text": "To solve this, implement a CGOA bridge where Go passes a cgo.Handle to C as the user token, C calls the registered chunk_cb with chunks, and Go converts chunks to Go slices sent on a channel. Maintain",
-            "isCorrect": false
-          }
-        ],
-        "explanation": "## Why This Is Asked\nTests memory ownership and boundary safety when mixing Go and C. Candidates must implement correct allocation/free on the C side and valid binding in Go, ensuring no Go pointers cross into C and that allocations are freed.\n\n## Key Concepts\n- CGO memory ownership across boundaries\n- CGO pointer rules: avoid passing Go pointers to C\n- Concurrency safety with CGO calls\n- Leak prevention via paired malloc/free\n\n## Code Example\n```c\n// cg_seq.h\nint* generate_seq(int n);\nvoid free_seq(int* p);\n```\n\n```go\n// go_bind.go\n/*\n#cgo CFLAGS: -I.\n#include \"cg_seq.h\"\n*/\nimport \"C\"\n\nfunc GenerateSeq(n int) *C.int { return C.generate_seq(C.int(n)) }\nfunc FreeSeq(p *C.int) { C.free_seq(p) }\n```\n\n## Follow-up Questions\n- How would you return the length safely alongside the pointer?\n- How to detect leaks in tests with tools like valgrind or Go race detector?",
-        "difficulty": "beginner"
-      },
-      {
-        "id": "cgoa-q-17",
-        "questionId": "q-24432",
-        "question": "Design a CGOA wrapper for a C function that scales a data buffer in place: void transform_inplace(double* data, size_t n, double scale); The Go wrapper should expose TransformInPlace(data []float64, scale float64) error, passing the Go slice to C and mutating it in place. Ensure zero allocations, handle n == 0 gracefully, and demonstrate two concurrent goroutines updating separate buffers?",
-        "type": "single",
-        "options": [
-          {
-            "id": "a",
-            "text": "Implement a CGO wrapper that calls the C function, passing the Go slice data as a C pointer to a uint8_t array along with its length. If the function returns 0, return true with an empty string; if it returns non-zero,…",
-            "isCorrect": false
-          },
-          {
-            "id": "b",
-            "text": "Design a CGOA wrapper for a C function that scales a data buffer in place: void transform_inplace(double* data, size_t n, double scale); The Go binding should expose TransformInPlace(data []float64, s",
-            "isCorrect": true
-          },
-          {
-            "id": "c",
-            "text": "Implement a CGO wrapper that uses a Go callback registered via a gcgo.Handle. C streams input chunks, calls on_record for each json_record (malloc'ed); Go copies the data, frees the C string, and send",
-            "isCorrect": false
-          },
-          {
-            "id": "d",
-            "text": "Implement a CGOA wrapper where start_processing begins C work and reports progress via a callback. The Go binding exposes StartProcessing(data []byte) (<-chan ProgressEvent, <-chan error). Use a C con",
-            "isCorrect": false
-          }
-        ],
-        "explanation": "## Why This Is Asked\nThis tests CGO memory sharing, in-place mutation, and concurrency safety: Go -> C pointer passing, mutating Go memory in C, and correctness under parallel calls.\n\n## Key Concepts\n- CGO memory sharing\n- Passing Go slices to C\n- In-place mutation and memory safety\n- Concurrency and goroutine safety\n- Edge-case handling for n == 0\n\n## Code Example\n```c\n// transform.h\n#ifndef TRANSFORM_H\n#define TRANSFORM_H\n#include <stddef.h>\nvoid transform_inplace(double* data, size_t n, double scale);\n#endif\n```\n\n```c\n// transform.c\n#include \"transform.h\"\n#include <stddef.h>\nvoid transform_inplace(double* data, size_t n, double scale) {\n    if (data == NULL || n == 0) return;\n    for (size_t i = 0; i < n; ++i) {\n        data[i] *= scale;\n    }\n}\n```\n\n```go\n// transform.go\npackage transform\n/*\n#include \"transform.h\"\n*/\nimport \"C\"\nimport \"unsafe\"\n\nfunc TransformInPlace(data []float64, scale float64) error {\n    if len(data) == 0 { return nil }\n    C.transform_inplace((*C.double)(unsafe.Pointer(&data[0])), C.size_t(len(data)), C.double(scale))\n    return nil\n}\n```\n\n```go\n// main.go\npackage main\nimport (\n  \"fmt\" \n  \"sync\" \n  t \"./transform\" \n)\nfunc main() {\n  a := make([]float64, 1024)\n  b := make([]float64, 1024)\n  for i := range a { a[i] = float64(i) }\n  for i := range b { b[i] = float64(i) }\n  var wg sync.WaitGroup\n  wg.Add(2)\n  go func(){ defer wg.Done(); _ = t.TransformInPlace(a, 1.5) }()\n  go func(){ defer wg.Done(); _ = t.TransformInPlace(b, 0.5) }()\n  wg.Wait()\n  fmt.Println(a[0], b[0])\n}\n```\n\n## Follow-up Questions\n- How would you ensure safety if C stored a pointer to the data after the call returns?\n- What changes if data comes from a C-allocated buffer you must free after use?",
-        "difficulty": "beginner"
-      },
-      {
-        "id": "cgoa-q-18",
-        "questionId": "q-11182",
-        "question": "Design a CGOA binding for a C streaming API that delivers events on a worker thread via a callback with a user context. Expose StartStream() (<-chan Event, func()) where Event mirrors the C struct. Implement a trampoline to deliver events into a Go channel safely, using a cgo.Handle to pass the Go receiver, and provide a stop/cancel function that stops the C stream and frees resources. Ensure no use-after-free and thread safety?",
-        "type": "single",
-        "options": [
-          {
-            "id": "a",
-            "text": "Bridge by CGOA: expose C int add(int a, int b) to Go. In bridge.h declare int add(int a, int b); In Go: include the header, import \\\"C\\\", and implement Add(a,b int) int { return int(C.add(C.int(a), C.",
-            "isCorrect": false
-          },
-          {
-            "id": "b",
-            "text": "Use a Go registry (cgo.Handle) to pass a Go channel reference as ctx to stream_strings. The C callback converts the malloc'ed msg to a Go string via C.GoString, frees msg, then pushes to the channel t",
-            "isCorrect": false
-          },
-          {
-            "id": "c",
-            "text": "Design a CGO wrapper around a C function that processes blocks asynchronously via a C thread pool and reports per-block results through a callback, returning a final JSON allocated with malloc. The Go binding should exp…",
-            "isCorrect": false
-          },
-          {
-            "id": "d",
-            "text": "Design a CGOA binding for a C streaming API that delivers events on a worker thread via a callback with a user context. Expose StartStream() (<-chan Event, func()) where Event mirrors the C struct. Im",
-            "isCorrect": true
-          }
-        ],
-        "explanation": "## Why This Is Asked\nTests real-world CGO patterns: safe cross-thread callbacks, Go<->C memory ownership, and lifecycle management without leaks.\n\n## Key Concepts\n- CGO trampolines and Go callbacks from C threads\n- Passing Go values to C via handles and avoiding pointer leaks\n- Channel lifecycles and cancel/cleanup semantics across threads\n\n## Code Example\n```c\n// header (c_api.h)\ntypedef struct { uint32_t id; double value; } Event;\nvoid start_stream(void (*cb)(const Event*, void*), void* ctx);\nvoid stop_stream(void* ctx);\n```\n```go\n// binding.go (conceptual)\ntype Event struct { ID uint32; Value float64 }\nfunc StartStream() (<-chan Event, func()) { /* trampoline using cgo.Handle */ }\n```\n\n## Follow-up Questions\n- How would you handle backpressure if the C thread bursts faster than Go can process events?\n- How to ensure proper cleanup if StartStream is called repeatedly in short intervals?",
-        "difficulty": "advanced"
-      },
-      {
-        "id": "cgoa-q-19",
-        "questionId": "q-22885",
-        "question": "Design a CGOA wrapper for a C function that streams a sequence of binary video frames and reports per-frame metrics via a C callback, returning a JSON array with elements like frame, decode_ms, bytes_out, and checksum. The C API is: typedef void (*frame_cb)(size_t frame_idx, uint64_t decode_ms, size_t bytes_out, const char* checksum, void* user); void stream_frames(size_t n, const void** blocks, const size_t* lengths, frame_cb cb, void* user); Provide header and minimal C implementation allocating the final JSON with malloc, a Go binding exposing StreamFrames(frames [][]byte) (string, error) via CGO, and a Go program that uses a worker pool to feed frames and collect per-frame stats with proper memory ownership and error propagation?",
-        "type": "single",
-        "options": [
-          {
-            "id": "a",
-            "text": "Register a C callback from Go, map a unique id to a Go channel, and have a tiny C wrapper forward data to that id. Copy data into a Go byte slice before enqueue to a worker pool; ensure stop_streaming",
-            "isCorrect": false
-          },
-          {
-            "id": "b",
-            "text": "Proposed approach: Create a CGOA binding that registers a C callback. The C side streams frames and invokes the callback; Go collects per-frame metrics into a JSON array. The C header returns a malloc",
-            "isCorrect": true
-          },
-          {
-            "id": "c",
             "text": "Leverage a per-stream registry in Go and a single exported C callback. Assign each stream a Go handle (via cgo.Handle or a pointer in a sync.Map) and pass that handle to C as user. The C callback cons",
             "isCorrect": false
           },
           {
-            "id": "d",
-            "text": "Create a Go type that holds the C pointer, call create_book, convert the C string with C.GoString, and free via free_book in Close or a runtime.SetFinalizer. Title uses book_title. Demonstrate two gor",
+            "id": "b",
+            "text": "Create a per-call Go context and pass a go:export callback to C. Use a cgo.Handle to hold a Go channel and send progress integers from the C callback. ProcessData allocates the handle, invokes process_data_async with th…",
             "isCorrect": false
+          },
+          {
+            "id": "c",
+            "text": "Design a CGO wrapper for a C streaming parser that processes binary packets in chunks and reports per-chunk metrics via a C callback. Expose a Go API with the following signatures: - `StartStream(cb func(string)) (Handl…",
+            "isCorrect": false
+          },
+          {
+            "id": "d",
+            "text": "Bind the C callback into Go by using a uintptr or Go-side handle, copy each incoming block into a Go slice in the callback, and send it on a channel. Ensure the C blocks are not freed until after the",
+            "isCorrect": true
           }
         ],
-        "explanation": "## Why This Is Asked\nThis question probes memory ownership and callback patterns across CGO boundaries, plus building a streaming API in C that reports per-frame metrics to Go without leaking memory. It also tests robust error propagation in concurrent Go code feeding C.\n\n## Key Concepts\n- CGO callback safety and Go<->C lifetime management\n- Memory ownership across malloc/free boundaries\n- Streaming data in worker pools with backpressure\n- Error propagation from C callbacks to Go\n\n## Code Example\n```c\n// C header\ntypedef void (*frame_cb)(size_t, uint64_t, size_t, const char*, void*);\nvoid stream_frames(size_t n, const void** blocks, const size_t* lengths, frame_cb cb, void* user);\n\n// Minimal implementation sketch (allocate final JSON with malloc)\n```\n\n```go\n// CGO binding sketch exposing StreamFrames(frames [][]byte) (string, error)\n```\n\n## Follow-up Questions\n- How would you handle backpressure if Go sinks slow?\n- How would you extend to streaming large JSON without buffering entire result in memory?",
+        "explanation": "## Why This Is Asked\nTests CGO callback bridging, memory ownership, and cross-language lifecycle management for streaming data. Ensures correct data-copying semantics, error propagation, and clean shutdown in a production-like scenario.\n\n## Key Concepts\n- CGO callback integration and Go <-> C ownership\n- Copy-on-receive to avoid dangling pointers\n- Synchronization between producer (C) and consumer (Go)\n- Cleanup of C-allocated resources from Go\n\n## Code Example\n```javascript\n// market_stream.h\ntypedef void (*block_cb)(const void* data, size_t len, void* user);\nint start_market_stream(const char* symbol, block_cb cb, void* user);\nvoid stop_market_stream(void);\nchar* get_summary_json(void);\n```\n```javascript\n// Minimal C wrapper (market_stream.c)\n#include \"market_stream.h\"\n#include <stdlib.h>\n#include <string.h>\nstatic void bridge_cb(const void* data, size_t len, void* user){\n  // Copy data for Go consumption; actual transfer to Go would be via a registered callback\n  unsigned char* copy = (unsigned char*)malloc(len);\n  memcpy(copy, data, len);\n  // In real impl, enqueue copy to a Go channel via cgo.Handle or similar\n  (void)copy;\n}\nint start_market_stream(const char* symbol, block_cb cb, void* user){\n  // Start streaming and call cb for each block (omitted for brevity)\n  (void)symbol; (void)cb; (void)user;\n  return 0;\n}\nvoid stop_market_stream(void){}\nchar* get_summary_json(void){ return NULL; }\n```\n```javascript\n// Go binding sketch (market_stream.go)\npackage market\n/*\n#include \"market_stream.h\"\n*/\nimport \"C\"\nimport (\n  \"unsafe\"\n)\n\n// StreamMarket starts a market data stream and returns channels (illustrative)\nfunc StreamMarket(symbol string) (<-chan []byte, <-chan error) {\n  ch := make(chan []byte)\n  errc := make(chan error, 1)\n  // Real CGO bridge would register a Go callback and push copies to ch\n  _ = unsafe.StringData // placeholder to avoid unused in real code\n  go func(){ close(ch); close(errc) }()\n  return ch, errc\n}\n```\n\n## Follow-up Questions\n- How would you handle backpressure if the C library emits blocks faster than Go can process?\n- How would you ensure that Stop() waits for in-flight blocks to be copied and that the JSON summary is always freed?",
         "difficulty": "intermediate"
       },
       {
-        "id": "cgoa-q-20",
-        "questionId": "q-3544",
-        "question": "Design a CGOA wrapper for a C API that streams a file's bytes via a callback: void stream_file(const char* path, void (*chunk_cb)(const uint8_t*, size_t, void*), void* user). The C function streams 4KB chunks and signals completion with a zero-length chunk. Expose in Go: func ReadFileStream(path string) (<-chan []byte, func()) that streams in a goroutine and returns a cancel function. Provide a header, a minimal C impl, the Go binding, and a small program that runs two streams concurrently?",
+        "id": "cgoa-q-7",
+        "questionId": "q-21847",
+        "question": "Design a CGOA wrapper for a C function that hashes a byte buffer and returns a heap-allocated hex string. The C API is: const char* hash_buffer(const unsigned char* data, size_t len, int* err); It should allocate a 16-hex-digit string and set err on failure. Provide: a C header, a minimal C implementation, a Go binding exposing GetBufferHash(data []byte) (string, error), and a small Go program that computes two buffers concurrently to demonstrate thread-safety and memory ownership?",
         "type": "single",
         "options": [
           {
             "id": "a",
-            "text": "Serialize CGO calls with a mutex, copy the C message to Go, free the C result, and return meaningful errors when nil or code != 0. Pass query as C string and free it. Ensure no Go pointers escape into",
+            "text": "Create a header with an opaque Session type and three API functions. In Go, wrap as type Session struct{ p *C.Session } and implement CreateSession(config string) (*Session, error), AnalyzeBatch(s *Se",
             "isCorrect": false
           },
           {
             "id": "b",
-            "text": "Describe a two-step CGO pattern: first call with buf NULL to obtain len, allocate buffer in Go, call again, convert with GoStringN, and return. Include error checks for truncation and NULLs, and ensur",
-            "isCorrect": false
-          },
-          {
-            "id": "c",
-            "text": "Safely bridge C and Go by copying each chunk, exporting a C callback (//export) and running the stream on its own thread; use a Go channel per stream and a cancel function to signal termination. Manag",
-            "isCorrect": true
-          },
-          {
-            "id": "d",
-            "text": "Bind the C function via CGO, declare the C function, call hash_buffer, copy the result with C.GoString, and free the C buffer with C.free. Validate err and NULL returns, handle empty input as empty ha",
-            "isCorrect": false
-          }
-        ],
-        "explanation": "## Why This Is Asked\nTests understanding of CGO callbacks, memory ownership, and concurrency when streaming data from C into Go. It also evaluates how to design a clean Go API around a C streaming pattern and cancellation.\n\n## Key Concepts\n- CGO callbacks and //export\n- Memory ownership across C↔Go boundaries\n- Per-stream isolation and cancellation\n- Lifecycle management of buffers and channels\n\n## Code Example\n```c\n// header.h\n#include <stdint.h>\nvoid stream_file(const char* path, void (*chunk_cb)(const uint8_t*, size_t, void*), void* user);\n```\n```c\n// impl.c\n#include <stdio.h>\n#include <stdlib.h>\n#include <stdint.h>\n#include \"header.h\"\n\nvoid stream_file(const char* path, void (*chunk_cb)(const uint8_t*, size_t, void*), void* user){\n  FILE* f = fopen(path, \"rb\");\n  if (!f) { chunk_cb(NULL, 0, user); return; }\n  uint8_t buf[4096];\n  size_t n;\n  while ((n = fread(buf, 1, sizeof(buf), f)) > 0){\n    chunk_cb(buf, n, user);\n  }\n  fclose(f);\n  // end signal\n  chunk_cb(NULL, 0, user);\n}\n```\n```go\n// bindings.go\npackage main\n// #cinclude \"header.h\"\nimport \"C\"\nimport (\n  \"unsafe\"\n)\n\n//export goChunk\nfunc goChunk(cbuf *C.uint8_t, len C.size_t, user unsafe.Pointer) {\n  // implement copy and send on channel in Go side\n}\n\nfunc ReadFileStream(path string) (<-chan []byte, func()) {\n  ch := make(chan []byte)\n  // produce stream in a goroutine and return cancel func\n  // (Implementation details omitted for brevity in this example)\n  cancel := func() { close(ch) }\n  return ch, cancel\n}\n```\n```go\n// main.go\npackage main\nimport (\n  \"fmt\"\n)\nfunc main(){\n  ch1, cancel1 := ReadFileStream(\"a.dat\")\n  ch2, cancel2 := ReadFileStream(\"b.dat\")\n  go func(){ for b := range ch1 { fmt.Printf(\"a: %d bytes\\n\", len(b)) } }()\n  go func(){ for b := range ch2 { fmt.Printf(\"b: %d bytes\\n\", len(b)) } }()\n  // run briefly, then cancel\n  // ...\n  cancel1(); cancel2()\n}\n```",
-        "difficulty": "beginner"
-      },
-      {
-        "id": "cgoa-q-21",
-        "questionId": "q-5489",
-        "question": "Design a CGOA wrapper for a C function:\n\nint compute_stats(const double* samples, size_t n, char** out_summary, double* out_mean, double* out_std);\n\nThe C function allocates a heap-allocated summary string in out_summary and returns 0 on success, non-zero on error. Create a Go binding exposing:\n\nfunc ComputeStats(data []float64) (summary string, mean, std float64, err error)\n\n- Ownership: convert the C string with C.GoString and free it with C.free, after verifying inputs (n>0, data != nil).\n- Concurrency: call ComputeStats from two goroutines on two different data slices to prove thread-safety.\n\nInclude: a header, a minimal C implementation, the Go binding, and a small Go program showing two concurrent calls?",
-        "type": "single",
-        "options": [
-          {
-            "id": "a",
-            "text": "Implement a CGOA wrapper for a C streaming API with the signature `stream_open(url, on_block, user, handle_out)` and `void stream_close(void* handle)`, where `on_block` is invoked off a C worker thread per block. Provid…",
-            "isCorrect": false
-          },
-          {
-            "id": "b",
-            "text": "Use an opaque C context per detector. Go binds CreateDetector(mode) returning *Detector with Feed([]byte) error and Close() (string, error). Feed passes chunks via detector_feed; Close calls detector_",
-            "isCorrect": false
-          },
-          {
-            "id": "c",
-            "text": "Use a CGO wrapper that passes a C array of doubles to compute_stats, capturing a malloc-allocated summary string and the mean/std. Convert the summary with C.GoString, then free the C string via C.fre",
-            "isCorrect": true
-          },
-          {
-            "id": "d",
-            "text": "Use a two-pass approach: first call format_report(name, data, n, NULL, 0) to obtain required size, then allocate a C buffer of that size and call again. On success, use C.GoString to convert to Go, th",
-            "isCorrect": false
-          }
-        ],
-        "explanation": "## Why This Is Asked\nTests memory ownership across CGO boundaries, error propagation, and safe concurrent usage of a C API that allocates memory. It also covers input validation and proper cleanup without leaks.\n\n## Key Concepts\n- CGO memory ownership between C and Go\n- Passing Go slices to C as C arrays\n- Handling malloc/free across languages\n- Concurrency safety with per-call state\n\n## Code Example\n```javascript\n// Skeleton usage sketch (not functional) illustrating the binding call\npackage main\n// #include \"stats.h\"\nimport \"C\"\nimport \"fmt\"\n\nfunc main() {\n    data := []float64{1.0, 2.5, 3.2}\n    summary, mean, std, err := ComputeStats(data)\n    if err != nil { fmt.Println(\"err:\", err); return }\n    fmt.Println(summary, mean, std)\n}\n```\n\n## Follow-up Questions\n- How would you handle very large inputs or streaming data?\n- What if compute_stats sometimes returns partial results before free; how to guard?",
-        "difficulty": "beginner"
-      },
-      {
-        "id": "cgoa-q-22",
-        "questionId": "q-28012",
-        "question": "Design a CGOA wrapper for a C function that streams data blocks and reports per-block CRC32 via a progress callback, while returning a final batch JSON. The C API is: int stream_blocks(const uint8_t** blocks, size_t n, size_t block_len, void (*progress)(size_t idx, uint32_t crc, void* ctx), void* ctx, char** out_json); out_json is malloc'ed JSON array of { \"idx\": i, \"crc\": \"<hex>\", \"ok\": true/false }. Include: 1) a header and a minimal C impl that wires the callback; 2) a Go binding exposing StreamBlocks(blocks [][]byte, ctx context.Context) (string, error) that ensures memory ownership and safe callback bridging; and 3) a Go program that streams blocks via a worker pool, aggregates a final batch CRC over per-block CRCs, and demonstrates cancellation handling and error propagation?",
-        "type": "single",
-        "options": [
-          {
-            "id": "a",
-            "text": "Bridge CGO callbacks by exporting a C trampoline that calls back into Go using a stable handle. Pass a Go context or cancel channel as the ctx. On cancel, signal C wrapper via an atomic flag to abort.",
-            "isCorrect": true
-          },
-          {
-            "id": "b",
-            "text": "Bridge a C streaming callback by exposing StartStreaming() (<-chan float64, <-chan error) in Go. Use a small Go registry of int handles to map C callbacks to Go channels; pass an opaque int handle as",
+            "text": "Declare the C function in a preamble, call it from Go, convert the returned char* with C.GoString, and defer C.free(ptr) to avoid leaks. Prefer a small wrapper that owns the allocation and exposes a d",
             "isCorrect": false
           },
           {
@@ -689,47 +239,227 @@
           },
           {
             "id": "d",
-            "text": "Design a CGO wrapper for a C function that verifies a batch of cryptographic signatures on streaming blocks. The C API should be: `int verify_blocks(const uint8_t** blocks, const size_t* block_lens, size_t n, const uint…",
-            "isCorrect": false
+            "text": "Bind the C function via CGO, declare the C function, call hash_buffer, copy the result with C.GoString, and free the C buffer with C.free. Validate err and NULL returns, handle empty input as empty ha",
+            "isCorrect": true
           }
         ],
-        "explanation": "## Why This Is Asked\nInterviews probe safe CGO callback design, memory ownership, and cancellation semantics when Go and C share state in long-running tasks. This question enforces careful lifetime management and thread-safety in both directions.\n\n## Key Concepts\n- CGO callbacks and trampoline patterns\n- Memory ownership across C/Go boundaries\n- Cancellation signaling and context propagation\n- Concurrency via worker pools and final aggregation\n\n## Code Example\n```c\n// header\nint stream_blocks(const uint8_t** blocks, size_t n, size_t block_len, void (*progress)(size_t idx, uint32_t crc, void* ctx), void* ctx, char** out_json);\n```\n```c\n// minimal C impl: wires callback and returns malloc'ed JSON in out_json\n```\n```go\n// go binding: StreamBlocks(blocks [][]byte, ctx context.Context) (string, error)\n```\n```go\n// Go program: worker pool streaming and final CRC aggregation\n```\n\n## Follow-up Questions\n- How would you test CGO callbacks under goroutine preemption?\n- How would you handle C errors that don’t call back before returning?",
-        "difficulty": "advanced"
+        "explanation": "## Why This Is Asked\\nThis question tests memory ownership across Go/C, error propagation across CGO, and safe concurrency of bindings.\\n\\n## Key Concepts\\n- CGO memory management across language boundaries\\n- Error propagation across C/Go boundaries\\n- Thread safety and absence of global state in bindings\\n\\n## Code Example\\n(Provide a header, C implementation, Go binding, and a small Go program in your repo)\\n\\n## Follow-up Questions\\n- How would you adapt this to support streaming data and incremental hashing?\\n- How do you test concurrency safety and memory leaks in the wrapper?",
+        "difficulty": "beginner"
       },
       {
-        "id": "cgoa-q-23",
-        "questionId": "q-3266",
-        "question": "Design a CGOA wrapper for a C library function that formats a message into a pre-allocated buffer: int format_message(const char* name, char* out, size_t out_size); It should return the number of bytes written or -1 on error with errno set to ERANGE when the buffer is too small. Expose a Go binding: func FormatMessage(name string) (string, error) that starts with 128 bytes and auto-resizes to 256, 512, then 1024 on ERANGE. Ensure concurrent calls are safe. Include header, C impl, Go binding, and a small multi-goroutine test?",
+        "id": "cgoa-q-8",
+        "questionId": "q-19025",
+        "question": "Design a CGOA wrapper for a C function that processes streaming binary data in chunks and reports progress via a C callback. Expose Go binding ProcessStream(chunks [][]byte, onProgress func(percent int, status string)) (string, error). Ensure memory ownership of C-allocated buffers, thread-safety, and support for multiple concurrent streams. Include a header, a minimal C implementation with malloc, a Go binding, and a small Go program streaming chunks with a worker pool?",
         "type": "single",
         "options": [
           {
             "id": "a",
-            "text": "Implement FormatMessage using a resize loop. For size in [128,256,512,1024]: allocate buf, cname := C.CString(name); defer C.free(unsafe.Pointer(cname)); n := C.format_message(cname, (*C.char)(unsafe.",
-            "isCorrect": true
-          },
-          {
-            "id": "b",
-            "text": "Implement a C header and minimal implementation for process_blocks_async. Pass blocks as an array of pointers and lengths from Go via CGO, and bridge the callback into Go using an exported Go callback function that send…",
+            "text": "Use CGO to wrap reverse_inplace with a Go helper that copies s to a C buffer (C.CString), defers C.free, calls C.reverse_inplace, and returns C.GoString. In main, spawn two goroutines with distinct st",
             "isCorrect": false
           },
           {
+            "id": "b",
+            "text": "In CGO you cannot pass Go function pointers to C; instead export a Go callback and route through a stable C shim. Use a Go handle (via cgohandle) to store the Go callback per stream, pass the opaque h",
+            "isCorrect": true
+          },
+          {
             "id": "c",
-            "text": "## Plan Implement a C wrapper function `sort_strings` that accepts input strings, allocates the output array with `malloc`, and returns sorted results. In the Go binding, export a Go comparator as a C callback using `//…",
+            "text": "Design a CGOA wrapper for a C function that encrypts streaming blocks and returns per-block ciphertext metadata. The C API: int encrypt_batch(const uint8_t** blocks, size_t n, size_t block_len, char**",
             "isCorrect": false
           },
           {
             "id": "d",
-            "text": "I would implement process_matrix to allocate a JSON array with per-column stats, compute mean and stddev in a single pass with Welford's algorithm, and return JSON via *out_json. The Go binding conver",
+            "text": "Expose ComputeStats([]float64) ([]Stat, error) by wrapping a C function that returns a heap-allocated Stat array. Iterate over the C array in Go, map fields to a Go slice, convert tag with C.GoString,",
             "isCorrect": false
           }
         ],
-        "explanation": "## Why This Is Asked\nTests safe CGO buffer management, error propagation via errno, and concurrent invocation patterns.\n\n## Key Concepts\n- CGO memory lifetimes across Go/C boundaries\n- Preallocated buffers and safe Go->C data transfer\n- Handling errno and ERANGE for dynamic resizing\n- Concurrency safety with per-call allocations\n\n## Code Example\n```javascript\n// C header\nint format_message(const char* name, char* out, size_t out_size);\n\n// Minimal C impl (header + body)\n#include <string.h>\n#include <errno.h>\nint format_message(const char* name, char* out, size_t out_size){\n  const char* greet = \"Hello, \";\n  size_t needed = strlen(greet) + strlen(name) + 2; // including '!'\n  if (out_size <= needed) { errno = ERANGE; return -1; }\n  strcpy(out, greet);\n  strcat(out, name);\n  strcat(out, \"!\");\n  return (int)strlen(out);\n}\n```\n\n```javascript\n// Go binding sketch (conceptual)\npackage main\n/*\n#include <stdlib.h>\n#include \"format.h\"\n*/\nimport \"C\"\nimport (\n  \"errors\"\n  \"unsafe\"\n)\n\nfunc FormatMessage(name string) (string, error) {\n  sizes := []int{128, 256, 512, 1024}\n  for _, s := range sizes {\n    buf := make([]byte, s)\n    cname := C.CString(name)\n    defer C.free(unsafe.Pointer(cname))\n    n := C.format_message(cname, (*C.char)(unsafe.Pointer(&buf[0])), C.size_t(s))\n    if n >= 0 {\n      return string(buf[:n]), nil\n    }\n    if C.errno != C.ERANGE {\n      return \"\", errors.New(\"format failed\")\n    }\n  }\n  return \"\", errors.New(\"buffer too small\")\n}\n```\n\n## Follow-up Questions\n- How would you handle C errors without errno propagation?  \n- How would you test cancellation and timeouts for concurrent calls?",
+        "explanation": "## Why This Is Asked\nTests mastery of CGO callbacks and memory ownership in streaming workloads.\n\n## Key Concepts\n- Go/C boundary callbacks without Go function pointers\n- cgohandle for cross-language state\n- thread safety and reentrancy in callbacks\n- lifecycle: acquire, use, release handles\n\n## Code Example\n\n```go\n// Skeleton of binding using //export progressBridge and a handle map\n```\n\n## Follow-up Questions\n- How would you adapt for errors reported from C to Go?\n- How would you test concurrency across many streams?",
+        "difficulty": "advanced"
+      },
+      {
+        "id": "cgoa-q-9",
+        "questionId": "q-28825",
+        "question": "Design a CGOA wrapper for a C function that merges a stream of JSON fragments into a single JSON array using a streaming C API. The C API is: int merge_json_fragments(const char** fragments, size_t n, char** out_json); fragments are null-terminated strings; out_json is malloc'ed and must be freed by caller. Provide: 1) a C header and a minimal C implementation; 2) a Go binding exposing MergeJsonFragments(fragments []string) (string, error) via CGO; and 3) a Go program that streams fragments through a worker pool, collects the merged result and per-fragment metadata (e.g., index, fragment_len), with proper memory ownership and error propagation?",
+        "type": "single",
+        "options": [
+          {
+            "id": "a",
+            "text": "OpenStore calls kv_open and returns an error if the int* err is nonzero. Get calls kv_get; if non-null, convert with C.GoString and then free the C string; if null, return the error. Close calls kv_cl",
+            "isCorrect": false
+          },
+          {
+            "id": "b",
+            "text": "I would implement a CGO bridge where a Go-exported callback collects JSON per input line into a per-call slice using a unique ctx pointer. The wrapper calls parse_logs(lines, cb, ctx). In the callback",
+            "isCorrect": false
+          },
+          {
+            "id": "c",
+            "text": "Implement a CGO wrapper using a trampoline callback: create a registry of Go channels keyed by an opaque ctx, pass uintptr(ctx) to C, export a Go callback via //export, and have C call back with i/tot",
+            "isCorrect": false
+          },
+          {
+            "id": "d",
+            "text": "Approach: expose a CGO wrapper that passes a C array of const char* and handles memory ownership by freeing out_json with free(). Implement a C header with: int merge_json_fragments(const char** fragm",
+            "isCorrect": true
+          }
+        ],
+        "explanation": "This question tests: memory ownership transfer across CGO boundaries, correct use of malloc/free, and designing a streaming Go worker pool that coordinates with a C function via CGO. It also checks error propagation when C returns non-zero, and how to marshal Go slices to C arrays safely without leaks.",
+        "difficulty": "intermediate"
+      },
+      {
+        "id": "cgoa-q-10",
+        "questionId": "q-14738",
+        "question": "Design a CGOA wrapper for a C streaming JSON parser library that uses an opaque ParserHandle and a push_chunk/next_token API. Expose a Go binding that provides a JsonStream with Write([]byte) error and ReadToken() (string, error), and a clear memory ownership contract: next_token returns malloc’d tokens that must be freed via free_token. Implement a multi-stream worker pool to process tokens concurrently from many streams without leaking memory. Include a C header, minimal C implementation, the Go binding, and a runnable Go program illustrating concurrent processing and cleanup?",
+        "type": "single",
+        "options": [
+          {
+            "id": "a",
+            "text": "Create a Go type that holds the C pointer, call create_book, convert the C string with C.GoString, and free via free_book in Close or a runtime.SetFinalizer. Title uses book_title. Demonstrate two gor",
+            "isCorrect": false
+          },
+          {
+            "id": "b",
+            "text": "Design a CGOA wrapper around a C streaming JSON parser with an opaque ParserHandle and APIs: create_parser(), push_chunk(), next_token() returning malloc’d tokens, and free_token(). In Go, expose Json",
+            "isCorrect": true
+          },
+          {
+            "id": "c",
+            "text": "Use runtime/cgo.Handle to store Go callbacks for each subscription, pass the handle to C, export a Go callback that retrieves the handle, converts payload to Go string, and sends it to a channel. Ensu",
+            "isCorrect": false
+          },
+          {
+            "id": "d",
+            "text": "The binding should expose StreamChunks(data []byte, onChunk func(string) error) error; a C header declares stream_process and a CGO callback is exported to Go. The C impl slices data into 64-byte chun",
+            "isCorrect": false
+          }
+        ],
+        "explanation": "## Why This Is Asked\n\nThis tests CGO memory ownership, safe streaming boundaries, and concurrent processing of stateful C resources from Go.\n\n## Key Concepts\n\n- Go-C memory ownership and free_token contract\n- Opaque C handles lifecycles\n- Streaming parsers: chunked input, token boundaries\n- Concurrency: multi-stream worker pool, channel piping\n- Error propagation across boundaries and resource cleanup\n- Testing: race, partial token, cancellation\n\n## Code Example\n\n```c\n// header examples\ntypedef struct ParserHandle ParserHandle;\nParserHandle* create_parser(void);\nint push_chunk(ParserHandle*, const char* chunk, size_t len);\nchar* next_token(ParserHandle*, size_t* token_len, int* is_complete);\nvoid free_token(char* token);\n```\n```\n\n## Follow-up Questions\n\n- How to handle tokens larger than available memory?\n- How to implement cancellation and cleanup when a stream closes?\n```",
+        "difficulty": "advanced"
+      },
+      {
+        "id": "cgoa-q-11",
+        "questionId": "q-23386",
+        "question": "Design a CGOA binding for a C function: void process_stream(const double* data, size_t n, void (*progress)(const char* json, void* ctx), void* ctx); The function processes data in chunks and invokes progress with a malloc-allocated JSON string describing current stats. Provide a Go API: func StartStream(in <-chan []float64) (<-chan string, <-chan error) that streams chunks to process_stream and forwards progress messages to the output channel. Include: a header, a minimal C implementation that demonstrates the callback and frees memory after copy, and a small Go program showing two chunks processed concurrently?",
+        "type": "single",
+        "options": [
+          {
+            "id": "a",
+            "text": "A correct binding uses a Go-exported progress callback and a per-stream handle registry to avoid passing Go pointers across the CGO boundary. Copy the C string via C.GoString, send it on the output ch",
+            "isCorrect": true
+          },
+          {
+            "id": "b",
+            "text": "Design a CGO wrapper for a C function that streams a batch of binary blocks to a transformation routine, returns per-block results and a batch checksum as a JSON object allocated with malloc. Create: 1) a header and a m…",
+            "isCorrect": false
+          },
+          {
+            "id": "c",
+            "text": "Bridge a Go callback through CGO by storing the ProgressFunc in a cgo.Handle and passing its uintptr as the C callback context. The C progress_cb calls back into Go via a //export function, which retr",
+            "isCorrect": false
+          },
+          {
+            "id": "d",
+            "text": "Implement a CGOA binding for an opaque C Counter handle. API: typedef struct Counter Counter; Counter* CounterNew(int); void CounterInc(Counter*, int); int CounterValue(Counter*); void CounterFree(Cou",
+            "isCorrect": false
+          }
+        ],
+        "explanation": "## Why This Is Asked\n\nTests understanding of CGO callbacks, memory ownership, and safe concurrency in bindings.\n\n## Key Concepts\n\n- CGO callback bridging and go:export\n- Safe passing of context handles without Go pointers in C\n- Memory ownership: freeing C allocations after copy\n\n## Code Example\n\n```go\n// skeleton binding sketch: StartStream(in <-chan []float64) (<-chan string, <-chan error)\n// This example shows channel wiring and minimal callback handling\n```\n\n## Follow-up Questions\n\n- How would you test multiple concurrent streams safely?\n- How would you handle back-pressure if C stream is faster than Go consumer?",
         "difficulty": "beginner"
       },
       {
-        "id": "cgoa-q-24",
-        "questionId": "q-20674",
-        "question": "Design a CGOA wrapper for a C streaming decryption API that uses a callback to deliver decrypted chunks. The C API starts a stream with start_decrypt(const uint8_t* in, size_t n, void (*cb)(const uint8_t* data, size_t len, void* ctx), void* ctx); for each chunk, the callback provides a pointer and length. The Go surface must deliver chunks without copying, with safe memory ownership. Provide: 1) a header and minimal C impl using malloc for per-chunk stats; 2) a Go binding exposing StreamDecrypt(blocks [][]byte) (<-chan []byte, <-chan error); 3) a Go program using a worker pool feeding input and measuring per-block latency?",
+        "id": "cgoa-q-12",
+        "questionId": "q-27320",
+        "question": "Design a CGOA wrapper for a C function that validates a batch of X.509 certificates. C API: int validate_certs_batch(const char** certs, size_t n, char** out_json); out_json is a malloc'ed JSON array of {\"idx\": i, \"valid\": true/false, \"error\": \"<code>\"}. Provide: 1) a header and minimal C impl; 2) a Go binding exposing ValidateCertBatch(certs []string) (string, error) via CGO; and 3) a Go program that streams batches through a worker pool to validate concurrently and composes an overall batch digest (SHA256 over per-entry valid flags), with proper memory ownership and error propagation?",
+        "type": "single",
+        "options": [
+          {
+            "id": "a",
+            "text": "Map C User to Go: FetchUser calls C.fetch_user, checks nil, copies fields with C.GoString, then calls C.free_user(u). Return an idiomatic Go struct. On error, return a descriptive error. Launch two go",
+            "isCorrect": false
+          },
+          {
+            "id": "b",
+            "text": "Use CGO with a per-call context and a callback exported to Go. For each input, convert to C string, register its index, and call batch_process. The C callback copies the result to Go via a channel to maintain order and…",
+            "isCorrect": false
+          },
+          {
+            "id": "c",
+            "text": "Wrap a C function: int validate_certs_batch(const char** certs, size_t n, char** out_json); out_json is malloc’d JSON [{\\\"idx\\\":i,\\\"valid\\\":true|false,\\\"error\\\":\\\"...\\\"}]. Go binding: ValidateCertBatc",
+            "isCorrect": true
+          },
+          {
+            "id": "d",
+            "text": "Register per-task Go callbacks in a mutex-protected map[int]func(int,string). Create a Go–C bridge: assign a unique task handle, store the Go closure, pass the handle to C as an int with a static C progress callback. Ex…",
+            "isCorrect": false
+          }
+        ],
+        "explanation": "Why This Is Asked\nTests CGO memory ownership, error handling, and streaming logic across a C boundary.\n\nKey Concepts\n- CGO memory ownership: malloc/free across Go/C; ensure no leaks.\n- Passing slice data to C: convert Go []string to const char* array safely.\n- Error propagation: handle nonzero C return and per-entry errors in JSON.\n- Streaming: batch dispatch via worker pool with result aggregation and digest computation.\n\nCode Example\n```\n// Minimal header\nint validate_certs_batch(const char** certs, size_t n, char** out_json);\n```\n\nFollow-up Questions\n- How would you test memory safety across mixed Go/C boundaries?\n- How would you adapt the wrapper for streaming certificate updates (hot reloads) without leaks?",
+        "difficulty": "advanced"
+      },
+      {
+        "id": "cgoa-q-13",
+        "questionId": "q-21034",
+        "question": "Design a CGOA wrapper for a C function that processes a large array of doubles in fixed-size chunks, reporting per-chunk progress via a callback and returning a heap-allocated JSON with per-chunk results and a final checksum. Provide: 1) a header and minimal C impl (JSON allocated with malloc, freed by caller); 2) a Go binding exposing ProcessWithProgress(data []float64) (string, error) via CGO, with a Go callback translating progress updates into channel messages; 3) a Go program that uses a worker pool to stream chunks to the C function and aggregates per-chunk progress and results, ensuring memory ownership and error propagation?",
+        "type": "single",
+        "options": [
+          {
+            "id": "a",
+            "text": "Use a Go registry (cgo.Handle) to pass a Go channel reference as ctx to stream_strings. The C callback converts the malloc'ed msg to a Go string via C.GoString, frees msg, then pushes to the channel t",
+            "isCorrect": false
+          },
+          {
+            "id": "b",
+            "text": "A strong answer demonstrates: (1) C API returns a malloc'ed JSON string and exposes free_json; (2) Go binding builds an array of C.float* from [][]float32 blocks, calls fft_batch, uses C.GoString on t",
+            "isCorrect": false
+          },
+          {
+            "id": "c",
+            "text": "Offer a CGOA wrapper for a C function that processes a large double array in fixed-size chunks, reporting per-chunk progress via a callback and returning a heap-allocated JSON with per-chunk results a",
+            "isCorrect": true
+          },
+          {
+            "id": "d",
+            "text": "Safely bridge C and Go by copying each chunk, exporting a C callback (//export) and running the stream on its own thread; use a Go channel per stream and a cancel function to signal termination. Manag",
+            "isCorrect": false
+          }
+        ],
+        "explanation": "## Why This Is Asked\nThis tests CGO expertise with C callbacks, non-trivial memory ownership, and Go–C interaction under concurrency.\n\n## Key Concepts\n- C callback integration from Go via CGO\n- Memory ownership across language boundaries\n- Concurrency: worker pools and progress channels\n- Error propagation across CGO calls\n\n## Code Example\n```c\n// header\nchar* process_with_progress(const double* data, size_t n, size_t chunk, void (*progress)(size_t idx, double pct, void* user), void* user);\n```\n\n```c\n// minimal impl sketch: iterate chunks, call progress, build JSON, return malloc'ed string\n```\n\n```go\n// binding sketch: //export progress_cb\n//export progress_cb ...\n```\n\n## Follow-up Questions\n- How would you handle callback reentrancy and panic safety?\n- How to test memory ownership and avoid leaks in CGO bindings?",
+        "difficulty": "intermediate"
+      },
+      {
+        "id": "cgoa-q-14",
+        "questionId": "q-26750",
+        "question": "Design a CGOA wrapper for a C function that converts an array of int32 into a compact JSON string using a pre-allocated output buffer. C API: int ints_to_json(const int32_t* data, size_t n, char* out, size_t out_len); returns 0 on success, -1 if buffer is too small. Expose Go: func IntsToJSON(nums []int32) (string, error) that tries with an initial 1024 bytes, and if needed retries with a 4096 buffer; ensure memory ownership and error handling. Provide header, minimal C implementation, Go binding, and a Go program that calls it concurrently on two slices?",
+        "type": "single",
+        "options": [
+          {
+            "id": "a",
+            "text": "Use a per-stream bridge: allocate a Go channel, register a CGO-exported Go callback, map ctx to a Go struct with the channel and a cancellation flag. The C side calls log_cb on its thread; the callback checks cancellati…",
+            "isCorrect": false
+          },
+          {
+            "id": "b",
+            "text": "Go wrapper allocates buffers and handles retry on -1, using C.int and C.size_t; passes &nums[0] and len(nums) to C; on -1 reallocates and retries; converts final C string to Go string with C.GoString; no free needed",
+            "isCorrect": true
+          },
+          {
+            "id": "c",
+            "text": "Use CGO to fetch the thread pool with get_thread_pool() on the current thread, then pool_alloc(p, n) to reserve memory, wrapping the C pointer as a Go slice via unsafe.Slice. Never pass Go pointers to C functions; only…",
+            "isCorrect": false
+          },
+          {
+            "id": "d",
+            "text": "Implement a Go binding that converts []string to a C array using C.CString for each element, calls build_histogram, copies the returned JSON into a Go string with C.GoString, then properly frees both out_json with C.fre…",
+            "isCorrect": false
+          }
+        ],
+        "explanation": "## Why This Is Asked\nTests ability to design a CGO boundary with explicit memory management, buffer sizing strategy, and error handling for a common pre-allocated-buffer pattern.\n\n## Key Concepts\n- CGO memory ownership and memory safety at the boundary\n- Pre-allocated buffers with retry logic\n- Converting C strings to Go safely\n\n## Code Example\n```c\n// header\nint ints_to_json(const int32_t* data, size_t n, char* out, size_t out_len);\n```\n\n```c\n// minimal impl: writes [a,b,...] or -1 if too small\n#include <stdint.h>\n#include <stdio.h>\n\nint ints_to_json(const int32_t* data, size_t n, char* out, size_t out_len) {\n    int needed = snprintf(NULL, 0, \"[%d\", data[0]);\n    for (size_t i = 1; i < n; i++) {\n        needed += snprintf(NULL, 0, \",%d\", data[i]);\n    }\n    needed += 1; // closing bracket\n    if ((size_t)needed > out_len) return -1;\n    char *ptr = out;\n    ptr += sprintf(ptr, \"[%d\", data[0]);\n    for (size_t i = 1; i < n; i++) {\n        ptr += sprintf(ptr, \",%d\", data[i]);\n    }\n    *ptr = ']';\n    return 0;\n}\n```\n\n```go\n//go:build cgo\npackage main\n\n/*\n#include <stdint.h>\n#include <stdlib.h>\n\nint ints_to_json(const int32_t* data, size_t n, char* out, size_t out_len);\n*/\nimport \"C\"\nimport \"unsafe\"\n\nfunc IntsToJSON(nums []int32) (string, error) {\n    n := len(nums)\n    sizes := []C.size_t{1024, 4096}\n    \n    for _, size := range sizes {\n        buf := C.malloc(size)\n        defer C.free(unsafe.Pointer(buf))\n        \n        ret := C.ints_to_json((*C.int32_t)(unsafe.Pointer(&nums[0])), C.size_t(n), (*C.char)(buf), size)\n        if ret == 0 {\n            return C.GoString((*C.char)(buf)), nil\n        }\n    }\n    return \"\", fmt.Errorf(\"buffer too small even at 4096 bytes\")\n}\n```\n\n```go\n//go:build cgo\npackage main\n\nimport (\n    \"fmt\"\n    \"sync\"\n)\n\nfunc main() {\n    var wg sync.WaitGroup\n    \n    wg.Add(2)\n    go func() {\n        defer wg.Done()\n        result, err := IntsToJSON([]int32{1, 2, 3})\n        fmt.Printf(\"Slice 1: %s, err=%v\\n\", result, err)\n    }()\n    go func() {\n        defer wg.Done()\n        result, err := IntsToJSON([]int32{4, 5, 6, 7, 8})\n        fmt.Printf(\"Slice 2: %s, err=%v\\n\", result, err)\n    }()\n    wg.Wait()\n}\n```",
+        "difficulty": "beginner"
+      },
+      {
+        "id": "cgoa-q-15",
+        "questionId": "q-13677",
+        "question": "Design a CGOA wrapper for a C API that fills a caller-provided output buffer with a reversed version of an input string:\n\nsize_t reverse_string(const char* input, char* output, size_t max_len);\n\nIt writes at most max_len-1 chars, NUL-terminates, and returns the number of bytes written (excluding NUL). Expose Go: func ReverseGo(s string) (string, error) that allocates an output buffer, calls reverse_string, and returns the reversed string. Demonstrate two goroutines in parallel with different inputs. Include C header, a minimal C implementation, the Go binding, and a small test program?",
         "type": "single",
         "options": [
           {
@@ -739,26 +469,296 @@
           },
           {
             "id": "b",
-            "text": "Provide the C header greet.h with: char* greet(const char* name); void free_string(char* s); Then implement a C source that allocates via malloc and returns the string. In Go, use // #include \\\"greet.",
+            "text": "Implement a C function dedup_blocks that hashes each block with a simple FNV-1a, stores first-seen reference per hash, outputs a JSON like [{\"idx\":0,\"duplicate\":false,\"ref_idx\":null},...]. Allocate ou",
             "isCorrect": false
           },
           {
             "id": "c",
-            "text": "Bind a C streaming decrypt API via CGO and expose StreamDecrypt(blocks [][]byte) (<-chan []byte, <-chan error) in Go. Allocate C buffers for decrypted data but pass ownership to Go; once a chunk is co",
+            "text": "To solve it, implement reverse_string to write into a provided buffer and return written length; in Go, allocate a buffer of len(s)+1, pass its pointer via CGO, then slice to the written length and co",
             "isCorrect": true
           },
           {
             "id": "d",
-            "text": "Create a per-call Go context and pass a go:export callback to C. Use a cgo.Handle to hold a Go channel and send progress integers from the C callback. ProcessData allocates the handle, invokes process_data_async with th…",
+            "text": "The wrapper must copy the fields into a Go Item: Id from C.id, Score from C.score, Label := C.GoString(C.label); then free C.label with free_item and free_item itself. Expose CreateItem(seed int) (Ite",
             "isCorrect": false
           }
         ],
-        "explanation": "## Why This Is Asked\n\nTests CGO callback integration, memory ownership, and streaming semantics across Go and C. It probes safe zero-copy handling, error propagation, and lifecycle management when buffers cross language boundaries. It also evaluates handling of concurrency and backpressure in a streaming pipeline.\n\n## Key Concepts\n\n- CGO callbacks bridging Go and C\n- Memory ownership and buffer lifetimes\n- Zero-copy data sharing and safe freeing\n- Error propagation across language boundaries\n- Concurrency with streaming APIs\n\n## Code Example\n\n```c\n// header and minimal C impl\n#ifndef CGOA_DECRYPT_H\n#define CGOA_DECRYPT_H\n#include <stddef.h>\n#include <stdint.h>\n\ntypedef void (*chunk_cb_t)(const uint8_t* data, size_t len, void* ctx);\n\n// Start a decryption stream; on each chunk, call cb with data; ctx is user data\nint start_decrypt(const uint8_t* in, size_t n, chunk_cb_t cb, void* ctx);\n\n// Free a buffer previously handed to Go\nvoid free_chunk_buffer(uint8_t* buf);\n\n#endif // CGOA_DECRYPT_H\n```\n\n```c\n// minimal C impl (pseudo, focusing on ownership)\n#include <stdlib.h>\n#include <string.h>\n#include \"CGOA_DECRYPT.h\"\n\nstatic void blob_cb(const uint8_t* data, size_t len, void* ctx){\n    // in real impl, forward to Go via cgo callback\n}\n\nint start_decrypt(const uint8_t* in, size_t n, chunk_cb_t cb, void* ctx){\n    // naive: decrypt and callback with chunk\n    uint8_t* out = (uint8_t*)malloc(n);\n    if(!out) return -1;\n    memcpy(out, in, n);\n    cb(out, n, ctx); // Go must free via free_chunk_buffer\n    return 0;\n}\n\nvoid free_chunk_buffer(uint8_t* buf){\n    free(buf);\n}\n```\n\n```go\n// Go binding skeleton\npackage main\n/*\n#include \"CGOA_DECRYPT.h\"\n*/\nimport \"C\"\nimport (\n    \"runtime\"\n)\n\nfunc StreamDecrypt(blocks [][]byte) (<-chan []byte, <-chan error) {\n    out := make(chan []byte)\n    errs := make(chan error, 1)\n    // placeholder: real CGO bridge would set up callbacks here\n    go func() {\n        defer close(out); close(errs)\n        for _, b := range blocks {\n            // simulate in-place transfer with a copy-free bridge\n            _ = b\n        }\n        // signal completion\n    }()\n    return out, errs\n}\n```\n\n## Follow-up Questions\n\n- How would you implement robust backpressure and cancellation when the C side runs faster than Go consumes?\n- What tests would you add to verify memory ownership and absence of leaks in CI?",
+        "explanation": "## Why This Is Asked\nTests memory ownership across CGO, pre-allocated buffers, and concurrent calls—common in real bindings.\n\n## Key Concepts\n- Buffer ownership between Go and C\n- CGO pointer passing and slicing of results\n- Concurrency safety with shared C code\n- Correct NUL handling and length reporting\n\n## Code Example\n```javascript\n// C header (reverse_string.h)\nsize_t reverse_string(const char* input, char* output, size_t max_len);\n```\n```javascript\n// Minimal C implementation (reverse_string.c)\n#include <string.h>\n#include <stddef.h>\n\nsize_t reverse_string(const char* input, char* output, size_t max_len) {\n  size_t len = strlen(input);\n  if (len >= max_len) len = max_len - 1;\n  for (size_t i = 0; i < len; ++i) {\n    output[i] = input[len - 1 - i];\n  }\n  output[len] = '\\0';\n  return len;\n}\n```\n```javascript\n// Go binding (cgobinding.go)\npackage main\n/*\n#include <stdlib.h>\n#include \"reverse_string.h\"\n*/\nimport \"C\"\nimport (\n  \"fmt\"\n  \"unsafe\"\n)\n\nfunc ReverseGo(s string) (string, error) {\n  in := C.CString(s)\n  defer C.free(unsafe.Pointer(in))\n  buf := make([]byte, len(s)+1)\n  written := C.reverse_string(in, (*C.char)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)))\n  if int(written) < 0 {\n    return \"\", fmt.Errorf(\"reverse failed\")\n  }\n  return string(buf[:written]), nil\n}\n```\n```javascript\n// Test program (main.go)\npackage main\nimport (\n  \"fmt\"\n  \"sync\"\n)\nfunc main() {\n  var wg sync.WaitGroup\n  inputs := []string{\"abcdef\", \"12345\"}\n  for _, s := range inputs {\n    wg.Add(1)\n    go func(str string) {\n      defer wg.Done()\n      res, err := ReverseGo(str)\n      if err != nil {\n        fmt.Println(\"err:\", err)\n        return\n      }\n      fmt.Println(\"in:\", str, \"out:\", res)\n    }(s)\n  }\n  wg.Wait()\n}\n```\n\n## Follow-up Questions\n- How would you add bounds checking for extremely long inputs? \n- How would you adapt for non-ASCII inputs and ensure no data loss while converting between C and Go?",
+        "difficulty": "beginner"
+      },
+      {
+        "id": "cgoa-q-16",
+        "questionId": "q-27627",
+        "question": "Design a CGOA wrapper for a C histogram library. The C API is: int histogram(const double* data, size_t n, unsigned int bins, unsigned int** counts, double** edges); The function allocates memory for counts (bins) and edges (bins+1) using malloc and returns 0 on success or non-zero on error. Provide: 1) header and minimal C implementation plus a free_histogram function to release memory; 2) a Go binding exposing ComputeHistogram(data []float64, bins int) (Histogram, error) where\n\ntype Histogram struct {\n  Counts []uint32\n  Edges  []float64\n}\n\nThe binding must copy the C data into Go slices and properly free the C memory; 3) a Go program that runs two goroutines concurrently on different datasets and prints histogram results. Demonstrate memory ownership transfer and race-free access?",
+        "type": "single",
+        "options": [
+          {
+            "id": "a",
+            "text": "I would design a CGO wrapper for a C API that initiates background jobs using configuration strings and reports progress through callbacks. The Go bindings would expose `StartJob(cfg string) (JobHandle, error)` to initi…",
+            "isCorrect": false
+          },
+          {
+            "id": "b",
+            "text": "OpenKV(path string) opens the store and stores the returned C handle. Put(key, value string) error converts both key and value to C strings, calls kv_store_put, then frees the temporary C strings. Get(key string) (strin…",
+            "isCorrect": false
+          },
+          {
+            "id": "c",
+            "text": "Bind a C progress callback to Go using //export, create a per-call Go context tied to a C user pointer, and push progress into a Go channel from the callback. Run the C function in a goroutine, return",
+            "isCorrect": false
+          },
+          {
+            "id": "d",
+            "text": "Implement a C wrapper that allocates counts and edges, and expose free_histogram. In Go, call histogram, copy into Go slices, then free via free_histogram. Create a small program that starts two gorou",
+            "isCorrect": true
+          }
+        ],
+        "explanation": "## Why This Is Asked\nTests CGO memory ownership, cross-language data transfer, and safe concurrency with a real C API that allocates memory.\n\n## Key Concepts\n- Ownership transfer from C to Go\n- Copying vs zero-copy boundaries\n- Proper freeing of C-allocated memory\n- Concurrency: multiple CGO calls in parallel\n\n## Code Example\n```c\n// header.h\nint histogram(const double* data, size_t n, unsigned int bins, unsigned int** counts, double** edges);\nvoid free_histogram(unsigned int* counts, double* edges);\n```\n```c\n// impl.c\n#include <stdlib.h>\n#include \"header.h\"\n\nint histogram(const double* data, size_t n, unsigned int bins, unsigned int** counts, double** edges) {\n  if (!data || n == 0 || bins == 0) return -1;\n  *counts = (unsigned int*)malloc(bins * sizeof(unsigned int));\n  *edges  = (double*)malloc((bins + 1) * sizeof(double));\n  if (!*counts || !*edges) { free(*counts); free(*edges); return -1; }\n  // simple uniform histogram\n  for (unsigned int i = 0; i < bins; ++i) (*counts)[i] = 0;\n  double minv = data[0], maxv = data[0];\n  for (size_t i = 1; i < n; ++i) { if (data[i] < minv) minv = data[i]; if (data[i] > maxv) maxv = data[i]; }\n  double width = (maxv - minv) / bins;\n  for (unsigned int i = 0; i <= bins; ++i) (*edges)[i] = minv + i * width;\n  for (size_t i = 0; i < n; ++i) {\n    unsigned int idx = (unsigned int)((data[i] - minv) / width);\n    if (idx >= bins) idx = bins - 1;\n    (*counts)[idx]++;\n  }\n  return 0;\n}\n\nvoid free_histogram(unsigned int* counts, double* edges) {\n  free(counts);\n  free(edges);\n}\n```\n```go\n// histogram.go\npackage histogram\n/*\n#include \"header.h\"\n*/\nimport \"C\"\nimport (\n  \"errors\"\n  \"unsafe\"\n)\n\ntype Histogram struct {\n  Counts []uint32\n  Edges  []float64\n}\n\nfunc ComputeHistogram(data []float64, bins int) (Histogram, error) {\n  if len(data) == 0 || bins <= 0 {\n    return Histogram{}, errors.New(\"invalid input\")\n  }\n  var counts *C.uint32_t\n  var edges *C.double\n  // Because Go cannot allocate C memory directly for this pattern, use cgo calls\n  cCounts := (**C.uint32_t)(unsafe.Pointer(&counts))\n  cEdges := ((**C.double)(unsafe.Pointer(&edges)))\n  n := C.size_t(len(data))\n  res := C.histogram((*C.double)(&data[0]), n, C.uint(bins), counts, edges)\n  if res != 0 {\n    return Histogram{}, errors.New(\"histogram failed in C\")\n  }\n  // Copy to Go slices\n  goCounts := make([]uint32, bins)\n  goEdges := make([]float64, bins+1)\n  // Copy memory (unsafe)\n  for i := 0; i < bins; i++ {\n    goCounts[i] = uint32(*(*uint32)(unsafe.Pointer(uintptr(unsafe.Pointer(counts)) + uintptr(i)*unsafe.Sizeof(uint32(0)))))\n  }\n  for i := 0; i <= bins; i++ {\n    goEdges[i] = *(*float64)(unsafe.Pointer(uintptr(unsafe.Pointer(edges)) + uintptr(i)*unsafe.Sizeof(float64(0))))\n  }\n  C.free_histogram(counts, edges)\n  return Histogram{Counts: goCounts, Edges: goEdges}, nil\n}\n```\n\n## Follow-up Questions\n- How would you handle extremely large datasets where copying to Go becomes a bottleneck?\n- What happens if histogram fails mid-way and partial data was written?\n- How to adapt to 64-bit builds or different allocators?",
+        "difficulty": "beginner"
+      },
+      {
+        "id": "cgoa-q-17",
+        "questionId": "q-2478",
+        "question": "Implement a CGOA binding for a C matrix-vector multiply. Provide matvec.h and a minimal matvec.c implementing void matvec(const double* A, const double* x, double* y, int rows, int cols) that computes y[i] = sum_j A[i*cols + j] * x[j]. Write a CGO Go binding exposing MatVec(A []float64, x []float64, rows, cols int) ([]float64, error). Include a small Go program that runs two goroutines, each calling MatVec with different inputs to prove concurrency safety, and build steps to compile and run?",
+        "type": "single",
+        "options": [
+          {
+            "id": "a",
+            "text": "Validate input dims, allocate an output slice, pass pointers to C.matvec via CGO, and convert results back to Go safely. The two goroutines should operate on distinct A/x inputs with a sync.WaitGroup",
+            "isCorrect": true
+          },
+          {
+            "id": "b",
+            "text": "Use a per-library context with a Go callback stored via a handle (cgo.Handle). Export a Go function for C to call, enqueue events on a Go channel, and dispatch in a dedicated worker to preserve Go run",
+            "isCorrect": false
+          },
+          {
+            "id": "c",
+            "text": "Strategy: implement a trampoline for C→Go callbacks and a per-task registry. Expose CGO bindings that keep a Go channel for progress; pass a uintptr ctx to C to map to the Go channel. Use //export to",
+            "isCorrect": false
+          },
+          {
+            "id": "d",
+            "text": "Register per-task Go callbacks in a mutex-protected map[int]func(int,string). Create a Go–C bridge: assign a unique task handle, store the Go closure, pass the handle to C as an int with a static C progress callback. Ex…",
+            "isCorrect": false
+          }
+        ],
+        "explanation": "## Why This Is Asked\nTests CGO bindings, memory ownership across Go/C, and concurrency safety in a realistic, minimal setup.\n\n## Key Concepts\n- Go slices to C pointers, CGO bindings\n- Memory ownership across language boundaries\n- Row-major data layout and bounds checks\n- Safe concurrent calls without races\n\n## Code Example\n```c\n// matvec.h\n#ifndef MATVEC_H\n#define MATVEC_H\nvoid matvec(const double* A, const double* x, double* y, int rows, int cols);\n#endif\n```\n```c\n// matvec.c\n#include \"matvec.h\"\nvoid matvec(const double* A, const double* x, double* y, int rows, int cols) {\n  for (int i = 0; i < rows; ++i) {\n    double s = 0.0;\n    for (int j = 0; j < cols; ++j) s += A[i*cols + j] * x[j];\n    y[i] = s;\n  }\n}\n```\n```go\n// matvec.go\npackage matvec\n// CGO bindings to be implemented here\n```\n\n## Follow-up Questions\n- How would you handle C crashes and propagate errors to Go?\n- How would you extend to batched matvec for multiple rows efficiently?",
+        "difficulty": "beginner"
+      },
+      {
+        "id": "cgoa-q-18",
+        "questionId": "q-26129",
+        "question": "Design a CGOA wrapper for a C function verify_signatures(const uint8_t** blocks, size_t n, size_t block_len, const uint8_t* signatures, size_t sig_len, char** out_json); Each input block has a corresponding signature, and out_json is a malloc-allocated JSON array of objects {\"idx\":i,\"valid\":true|false}. Provide: 1) a header and a minimal C implementation; 2) a Go binding exposing VerifyBlocks(blocks [][]byte, signatures [][]byte) (string, error) via CGO; and 3) a Go program that streams blocks to a worker pool, aggregates per-block validity, and computes a batch checksum. Ensure memory ownership and error propagation are correct?",
+        "type": "single",
+        "options": [
+          {
+            "id": "a",
+            "text": "Implementation strategy: use a trampoline callback in Go (//export) to push JSON into a Go channel; C allocates json with malloc and Go frees it after consumption. Bindings expose StreamBlocks(blocks",
+            "isCorrect": false
+          },
+          {
+            "id": "b",
+            "text": "Describe wrapping a C streaming API with CGO: use a Go handle as the user context, pass it to start_stream, export a Go callback that copies each chunk to a new Go slice and sends it on a channel, and",
+            "isCorrect": false
+          },
+          {
+            "id": "c",
+            "text": "Explain how you'd implement a CGOA wrapper for verify_signatures using a bounded worker pool. Pass blocks and signatures to C, receive malloc-allocated JSON, convert to Go string, and free memory via",
+            "isCorrect": true
+          },
+          {
+            "id": "d",
+            "text": "Implement a C wrapper that allocates counts and edges, and expose free_histogram. In Go, call histogram, copy into Go slices, then free via free_histogram. Create a small program that starts two gorou",
+            "isCorrect": false
+          }
+        ],
+        "explanation": "## Why This Is Asked\nTests memory ownership across CGO, thread-safety, error translation, and streaming integration; assesses practical binding patterns under concurrency.\n\n## Key Concepts\n- CGO memory ownership and free pathways\n- Thread-safe C APIs vs Go concurrency\n- JSON marshaling across FFI\n- Error propagation and input validation\n- Batch processing with checksums\n\n## Code Example\n```javascript\n// Pseudo CGO binding sketch: convert Go slices to C, call verify_signatures, free JSON\n```\n\n## Follow-up Questions\n- How would you test memory safety under high concurrency and failure modes?\n- How would you adapt the API for variable block and signature lengths?",
+        "difficulty": "intermediate"
+      },
+      {
+        "id": "cgoa-q-19",
+        "questionId": "q-8207",
+        "question": "Design a CGOA wrapper for a C API that returns a dataset as a malloc'ed array of entries. Implement a header and C implementation that fills two entries:\n\ntypedef struct {\n  const char* key;\n  int value;\n} Entry;\n\nvoid get_entries(int* count, Entry** out);\nvoid free_entries(Entry*);\n\nExpose in Go:\n\ntype Entry struct { Key string; Value int }\nfunc GetEntries() ([]Entry, error)\n\nProvide a header, minimal C implementation that allocates two entries, the Go binding, and a small Go program that calls GetEntries and prints entries. What are the key steps to implement and ensure memory safety?",
+        "type": "single",
+        "options": [
+          {
+            "id": "a",
+            "text": "Design a CGO bridge for a C event loop that calls a callback from a dedicated thread into Go. Do not pass Go pointers to C; implement a per-stream registry keyed by an opaque handle, use a thread-safe",
+            "isCorrect": false
+          },
+          {
+            "id": "b",
+            "text": "Implement a CGOA wrapper where C provides a malloc'd array of Entry{key, value}. In Go, GetEntries allocates a []Entry by calling get_entries, converts each C string to Go string, copies values, and c",
+            "isCorrect": true
+          },
+          {
+            "id": "c",
+            "text": "Bridge a Go callback through CGO by storing the ProgressFunc in a cgo.Handle and passing its uintptr as the C callback context. The C progress_cb calls back into Go via a //export function, which retr",
+            "isCorrect": false
+          },
+          {
+            "id": "d",
+            "text": "Use //export to expose a Go callback to C. StartEventStream returns a channel and registers a C callback. The callback converts Event* to a Go struct using C.GoString, sends it on the channel, then fr",
+            "isCorrect": false
+          }
+        ],
+        "explanation": "## Why This Is Asked\nTests memory ownership, CGO bridging, and converting C strings into safe Go values with proper cleanup.\n\n## Key Concepts\n- CGO interfacing a C API with allocated outputs\n- Safe conversion of C strings to Go strings and freeing C memory\n- Memory ownership and error handling across language boundaries\n\n## Code Example\n```c\n// header.h\ntypedef struct { const char* key; int value; } Entry;\nvoid get_entries(int* count, Entry** out);\nvoid free_entries(Entry*);\n```\n\n```go\n// wrapper.go\ntype Entry struct { Key string; Value int }\nfunc GetEntries() ([]Entry, error) { /* call C.get_entries, convert, free */ }\n```\n```\n\n## Follow-up Questions\n- How would you handle larger datasets or streaming updates?\n- How would you add context cancellation and timeouts to the C call?",
+        "difficulty": "beginner"
+      },
+      {
+        "id": "cgoa-q-20",
+        "questionId": "q-25787",
+        "question": "Design a CGOA wrapper for a C API that returns a heap-allocated dataset struct. Provide: 1) header and minimal C impl; 2) a Go binding exposing type Dataset{N int; Values []float64; Labels []string} and CreateDataset(n int) (Dataset, error) that copies data and frees memory; 3) a Go program that concurrently requests two datasets and prints summaries. How would you implement memory ownership and error handling?",
+        "type": "single",
+        "options": [
+          {
+            "id": "a",
+            "text": "Explain how to wrap a C API that returns a heap-allocated dataset struct via CGOA. Include a header and minimal C impl for dataset_t with n, double* values, const char** labels; implement dataset_crea",
+            "isCorrect": true
+          },
+          {
+            "id": "b",
+            "text": "Use a trampoline approach: export a Go function goEventCb that the C code calls, and a per-subscription registry mapping a void* ctx to a Go func(int). On Subscribe, allocate a stable ctx handle for t",
+            "isCorrect": false
+          },
+          {
+            "id": "c",
+            "text": "## Plan Implement a C wrapper function `sort_strings` that accepts input strings, allocates the output array with `malloc`, and returns sorted results. In the Go binding, export a Go comparator as a C callback using `//…",
+            "isCorrect": false
+          },
+          {
+            "id": "d",
+            "text": "Open two independent DataSource handles with ds_open; Next fills a double value and returns a malloc’d errmsg that must be freed via free() when non-null; Close frees the handle. The binding must avoi",
+            "isCorrect": false
+          }
+        ],
+        "explanation": "## Why This Is Asked\nTests memory ownership across CGO, how to copy nested C data into Go, and proper cleanup in both directions. It also checks error propagation when allocations fail.\n\n## Key Concepts\n- CGO memory ownership and deep copies\n- Converting C arrays to Go slices\n- Defensive error handling and NULL checks\n\n## Code Example\n```c\n// dataset.h\n#include <stddef.h>\ntypedef struct { size_t n; double* values; const char** labels; } dataset_t;\ndataset_t* dataset_create(size_t n);\nvoid dataset_free(dataset_t* ds);\n```\n```c\n// dataset.c\n#include <stdlib.h>\n#include <string.h>\n#include \"dataset.h\"\ndataset_t* dataset_create(size_t n){\n  dataset_t* ds = (dataset_t*)malloc(sizeof(dataset_t));\n  if(!ds) return NULL;\n  ds->n = n;\n  ds->values = (double*)malloc(n * sizeof(double));\n  ds->labels = (const char**)malloc(n * sizeof(char*));\n  if(!ds->values || !ds->labels){ free(ds->values); free(ds->labels); free(ds); return NULL; }\n  for(size_t i=0;i<n;i++){\n    ds->values[i] = (double)i;\n    char tmp[16];\n    snprintf(tmp, sizeof(tmp), \"v%zu\", i);\n    ds->labels[i] = strdup(tmp);\n  }\n  return ds;\n}\nvoid dataset_free(dataset_t* ds){\n  if(!ds) return;\n  for(size_t i=0;i<ds->n;i++) free((void*)ds->labels[i]);\n  free(ds->labels);\n  free(ds->values);\n  free(ds);\n}\n```\n```go\n// dataset.go (Go binding sketch)\npackage cgowa\n/*\n#include \"dataset.h\"\n*/\nimport \"C\"\nimport (\n  \"errors\"\n)\n\ntype Dataset struct {\n  N      int\n  Values []float64\n  Labels []string\n}\n\n// CreateDataset creates a dataset by calling the C API and copying data\nfunc CreateDataset(n int) (Dataset, error) {\n  if n <= 0 {\n    return Dataset{}, errors.New(\"invalid size\")\n  }\n  ds := C.dataset_create(C.size_t(n))\n  if ds == nil {\n    return Dataset{}, errors.New(\"C allocation failed\")\n  }\n  // copy values\n  vals := make([]float64, int(ds.n))\n  valsPtr := (*[1 << 30]C.double)(unsafe.Pointer(ds.values))\n  for i := 0; i < int(ds.n); i++ {\n    vals[i] = float64(valsPtr[i])\n  }\n  // copy labels\n  labels := make([]string, int(ds.n))\n  for i := 0; i < int(ds.n); i++ {\n    labels[i] = C.GoString(ds.labels[i])\n  }\n  C.dataset_free(ds)\n  return Dataset{N: int(ds.n), Values: vals, Labels: labels}, nil\n}\n```\n\n```go\n// main.go\npackage main\nimport (\n  \"fmt\"\n  cgow \"path/to/your/cgowa\"\n  \"sync\"\n)\nfunc main() {\n  var wg sync.WaitGroup\n  for i := 0; i < 2; i++ {\n    wg.Add(1)\n    go func(size int) {\n      defer wg.Done()\n      d, err := cgow.CreateDataset(size)\n      if err != nil { fmt.Println(\"err\", err); return }\n      fmt.Printf(\"N=%d first_label=%s\\n\", d.N, d.Labels[0])\n    }(5*(i+1))\n  }\n  wg.Wait()\n}\n```\n\n## Follow-up Questions\n- How would you handle partial failures during copies? \n- How would you expose a view into the C memory without owning it? \n- What are the trade-offs of copying vs. zero-copy approaches in CGO?",
+        "difficulty": "beginner"
+      },
+      {
+        "id": "cgoa-q-21",
+        "questionId": "q-6938",
+        "question": "CGOA Binding: Streaming data via C callback into Go?\n\nProvide a header with:\n- typedef void (*chunk_cb_t)(const uint8_t*, size_t, void*);\n- void start_stream(chunk_cb_t cb, void* user);\n- void stop_stream();\n\nExpose in Go a binding exposing StartStreaming() (<-chan []byte, <-chan error) that starts the stream and yields each chunk to the channel. Allow two streams concurrently. Include a minimal C implementation that emits deterministic chunks, and a Go program that runs two streams in parallel. Include build steps?",
+        "type": "single",
+        "options": [
+          {
+            "id": "a",
+            "text": "## Solution ### 1. C Header and Implementation ```c // conv_batch.h #ifndef CONV_BATCH_H #define CONV_BATCH_H #include <stddef.h> #include <stdint.h> #ifdef __cplusplus extern \"C\" { #endif int apply_conv_batch(const uin…",
+            "isCorrect": false
+          },
+          {
+            "id": "b",
+            "text": "Use a Go wrapper that registers a Go callback via //export, creates a unique handle per stream stored in a map, passes the handle as the C user pointer, and in the callback copies data into a Go slice.",
+            "isCorrect": true
+          },
+          {
+            "id": "c",
+            "text": "Bridge C streaming callbacks to Go by exporting a Go handler and registering a C callback via //export. Implement a per-stream context attached to the user pointer, marshal batches into Go slices, and",
+            "isCorrect": false
+          },
+          {
+            "id": "d",
+            "text": "A correct answer describes implementing a CGO bridge that registers a C callback with a per-batch context, copies the malloc-allocated JSON to a Go string using C.GoBytes or equivalent, frees the C buffer immediately af…",
+            "isCorrect": false
+          }
+        ],
+        "explanation": "## Why This Is Asked\nTests understanding of CGO callbacks, memory management, and concurrency. It also probes ability to design safe lifetime handling across Go<->C barriers.\n\n## Key Concepts\n- CGO callbacks and //export\n- cgo.Handle or uintptr context passing\n- Memory safety: copy vs. share\n- Concurrency: per-stream channels and isolation\n\n## Code Example\n```javascript\n// not actual code here; see explanation\n```\n\n## Follow-up Questions\n- How would you handle backpressure if Go processes lagged behind C chunks?\n- How to avoid leaks if a stream errors mid-flight?",
+        "difficulty": "intermediate"
+      },
+      {
+        "id": "cgoa-q-22",
+        "questionId": "q-9685",
+        "question": "CGOA Binding: Implement a C streaming API wrapper to Go with progress callbacks. The C API is: typedef void (*progress_cb)(size_t processed, size_t total, void* ctx); void stream_init(size_t total); int stream_feed(const uint8_t* data, size_t len); int stream_finish(uint8_t** out, size_t* out_len, progress_cb cb, void* ctx); Expose a Go binding that provides type Stream with methods Write(p []byte) (int, error) and Finish() ([]byte, error). Ensure memory ownership is clear, progress callbacks are safe from Go, and that two goroutines can Write concurrently to the same Stream. Include a header, minimal C impl (simulate processing by reversing bytes) and a Go binding; provide build steps and a small test that demonstrates concurrency. ?",
+        "type": "single",
+        "options": [
+          {
+            "id": "a",
+            "text": "Provide per-hasher C context using hash_init; allocate a unique hash_ctx per Go Hasher; Write calls hash_update; Sum calls hash_finalize and copies the digest; Close frees with hash_free; ensure no sh",
+            "isCorrect": false
+          },
+          {
+            "id": "b",
+            "text": "Implement a CGO wrapper with a Node struct, build_list using strdup for each item, and return the head pointer. The free_list function traverses the list, freeing both the strings (via free()) and the nodes (via free())…",
+            "isCorrect": false
+          },
+          {
+            "id": "c",
+            "text": "Design a CGO wrapper around a C streaming encryption API that yields encrypted chunks through a callback. Provide a header and minimal C wrapper that streams input in blocks, allocates each encrypted chunk with malloc,…",
+            "isCorrect": false
+          },
+          {
+            "id": "d",
+            "text": "Design a Stream wrapper that owns a C handle and a progress channel. Export a C callback with //export to forward progress into Go, using a stable ctx pointer. Guard all Write calls with a mutex; ensu",
+            "isCorrect": true
+          }
+        ],
+        "explanation": "## Why This Is Asked\n\nTests understanding of cross-language memory ownership, CGO safety, and concurrency in real-world streaming use-cases.\n\n### Key Concepts\n- CGO memory ownership transfers\n- Cross-language callbacks from C to Go\n- Thread-safety and mutex-protected writes\n- Managing C-allocated buffers in Go with finalizers\n\n## Code Example\n```c\n// header (stream.h)\ntypedef void (*progress_cb)(size_t processed, size_t total, void* ctx);\nvoid stream_init(size_t total);\nint stream_feed(const uint8_t* data, size_t len);\nint stream_finish(uint8_t** out, size_t* out_len, progress_cb cb, void* ctx);\n```\n\n```go\n// binding.go (conceptual)\npackage stream\n// #include \"stream.h\"\n// //export progressGoCb\n// void progressGoCb(size_t p, size_t t, void* ctx);\nimport \"C\"\nimport (\n  \"runtime\"\n  \"sync\"\n)\n\ntype Stream struct {\n  cHandle C.voidptr\n  mu      sync.Mutex\n  ch      chan<- int\n}\n\n// Write and Finish implementations would wrap the C calls, manage memory,\n// and forward progress via the exported callback.\n```\n\n## Follow-up Questions\n- How would you handle backpressure between C and Go producers?\n- What changes if multiple Go streams wrap the same C streaming session?",
+        "difficulty": "intermediate"
+      },
+      {
+        "id": "cgoa-q-23",
+        "questionId": "q-25733",
+        "question": "Design a CGOA wrapper for a C function that tokenizes an input string into words, returning a malloc'ed array of C strings. API: int tokenize(const char* text, char*** tokens, size_t* count); Each token and the array are allocated by C and must be freed by the caller. Provide header + minimal C impl, a Go binding Tokens(text string) ([]string, error), and a Go program that tokenizes several inputs concurrently and cleans up correctly?",
+        "type": "single",
+        "options": [
+          {
+            "id": "a",
+            "text": "Design a CGO wrapper exposing ProcessStream(src []byte, onChunk func([]byte) error) error that streams data from C to Go via callbacks. Key points: use a cgo.Handle to pass a reference to a Go callback, ensure thread sa…",
+            "isCorrect": false
+          },
+          {
+            "id": "b",
+            "text": "Bridge a C streaming API into Go by exposing ProcessStream(in []byte) (<-chan []byte, func(), error). The wrapper registers a C callback, copies each chunk into a new Go slice, frees the C buffer after copying, and retu…",
+            "isCorrect": false
+          },
+          {
+            "id": "c",
+            "text": "Wrap a C function: int validate_certs_batch(const char** certs, size_t n, char** out_json); out_json is malloc’d JSON [{\\\"idx\\\":i,\\\"valid\\\":true|false,\\\"error\\\":\\\"...\\\"}]. Go binding: ValidateCertBatc",
+            "isCorrect": false
+          },
+          {
+            "id": "d",
+            "text": "To implement, Bind tokenize as: int tokenize(const char* text, char*** tokens, size_t* count); In Go, call C.tokenize, allocate a Go slice length *count, copy each C string with C.GoString, then free",
+            "isCorrect": true
+          }
+        ],
+        "explanation": "## Why This Is Asked\nTests memory ownership across CGO, translation to Go, and concurrency basics at beginner level. The task checks the ability to design clean ownership semantics, avoid leaks, and expose a Go-friendly API.\n\n## Key Concepts\n- CGO memory management\n- heap allocation and free in C\n- transferring C strings to Go safely\n- concurrency in Go with goroutines\n\n## Code Example\n```c\n// header\nint tokenize(const char* text, char*** tokens, size_t* count);\n\n// simple stub implementation (not production-ready)\n```\n\n```go\n// pseudo-binding sketch\n```\n\n## Follow-up Questions\n- How would you handle non-ASCII input or UTF-8 tokens?\n- How would you handle tokenize returning errors for extremely large inputs?",
+        "difficulty": "beginner"
+      },
+      {
+        "id": "cgoa-q-24",
+        "questionId": "q-16945",
+        "question": "Design a CGOA wrapper for a C function that streams data in chunks via a callback while processing a large input; provide a header and minimal C implementation that calls the callback with 64-byte chunks. Create a Go binding exposing StreamChunks(data []byte, onChunk func(string) error) error, wiring a CGO callback to the Go function with proper memory ownership and error propagation. Also provide a Go program that runs multiple concurrent streams with a worker pool and collects per-stream chunks into buffers?",
+        "type": "single",
+        "options": [
+          {
+            "id": "a",
+            "text": "Design a CGOA binding for a C key-value store API with an opaque handle. The C API: kv_open, kv_put, kv_get (allocates out_value), kv_free_string, kv_close. Go binding: type KVStore struct{ p *C.KVSto",
+            "isCorrect": false
+          },
+          {
+            "id": "b",
+            "text": "Use a CGO wrapper that creates a new Config with C.config_new(C.CString(json)) and returns an error if NULL. For ConfigToJSON, call C.config_to_json(h.ptr), convert with C.GoString, then C.free on the",
+            "isCorrect": false
+          },
+          {
+            "id": "c",
+            "text": "Use a trampoline with a CGO handle. Store the Go callback in a map, obtain a CGO handle, and pass the handle as ctx to register_cb. Export a Go function with //export that C calls; it looks up the han",
+            "isCorrect": false
+          },
+          {
+            "id": "d",
+            "text": "The binding should expose StreamChunks(data []byte, onChunk func(string) error) error; a C header declares stream_process and a CGO callback is exported to Go. The C impl slices data into 64-byte chun",
+            "isCorrect": true
+          }
+        ],
+        "explanation": "## Why This Is Asked\n\nThis tests CGOA cross-language callback wiring, memory ownership, and concurrency under real streaming workloads.\n\n## Key Concepts\n\n- CGO callback bridging and //export\n- Per-chunk memory ownership and copies into Go strings\n- Safe concurrency with worker pools and callback lifetimes\n- Error propagation from Go to C and back\n\n## Code Example\n\n```c\n// header\nvoid stream_process(const uint8_t* data, size_t len, void (*cb)(const char* chunk, size_t clen, void* user), void* user);\n```\n\n```c\n// minimal impl\n#include <stddef.h>\n#include <stdint.h>\n\nvoid stream_process(const uint8_t* data, size_t len, void (*cb)(const char*, size_t, void*), void* user) {\n  size_t i, n = (len + 63) / 64;\n  for (i = 0; i < n; ++i) {\n    size_t offset = i * 64;\n    size_t chunk_len = (offset + 64 <= len) ? 64 : (len - offset);\n    cb((const char*)(data + offset), chunk_len, user);\n  }\n}\n```\n\n```go\n// binding sketch\n//export goChunk\nfunc goChunk(cChunk *C.char, clen C.size_t, user unsafe.Pointer) {\n  b := C.GoBytes(unsafe.Pointer(cChunk), C.int(clen))\n  s := string(b)\n  // resolve and call stored Go callback\n  f := *(*func(string) error)(user)\n  _ = f(s)\n}\n```\n\n```go\n// usage sketch\nfunc StreamChunks(data []byte, onChunk func(string) error) error {\n  // set up CGO callback wiring\n  return nil\n}\n```\n\n## Follow-up Questions\n\n- How handle panics in onChunk without leaking C state?\n- How to scale to thousands of streams without goroutine starvation?",
         "difficulty": "intermediate"
       }
     ],
     "passingScore": 70,
-    "createdAt": "2026-12-09T23:24:21.704Z",
+    "createdAt": "2026-12-10T16:26:03.597Z",
     "version": 1
   }
 ]
